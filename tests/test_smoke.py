@@ -12,7 +12,14 @@ import yaml
 
 from scripts.test_stream import parse_ffprobe_summary
 from src.audio_monitor import AudioMonitor
-from src.gemini_vision import DailyQuotaTracker, VitalsReading, evaluate_vitals_breaches
+from src.gemini_vision import (
+    DailyQuotaTracker,
+    VitalsReading,
+    annotate_vitals_frame,
+    bgr_to_jpeg_bytes,
+    evaluate_vitals_breaches,
+    format_vitals_summary,
+)
 from src.notifier import AlertNotifier, parse_whatsapp_recipients
 from src.session import SessionNotFoundError, load_session_dict
 from src.storage import MonitorStore
@@ -51,7 +58,9 @@ def _make_pose(overrides: dict[int, tuple[float, float]]) -> list[FakeLandmark]:
 def test_config_yaml_loads_expected_sections() -> None:
     cfg = yaml.safe_load((PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert "device_id" in cfg["camera"]
-    assert cfg["vitals"]["thresholds"]["spo2_min"] == 92
+    assert cfg["vitals"]["thresholds"]["spo2_min"] == 87
+    assert cfg["vitals"]["summary_interval_sec"] == 3600
+    assert cfg["vitals"]["consecutive_breaches_to_alert"] == 1
     assert cfg["tube_guard"]["hand_to_face_ratio"] == 1.15
     assert cfg["notifications"]["ntfy_enabled"] is True
     assert cfg["notifications"]["whatsapp_enabled"] is True
@@ -293,3 +302,150 @@ def test_tube_guard_motion_only_termux_mode() -> None:
     a2 = guard.process_frame(base, now=101.6)
     assert a2.should_verify_with_vlm is True
     guard.close()
+
+
+def test_annotate_vitals_frame_and_summary() -> None:
+    import numpy as np
+
+    frame = np.full((720, 1280, 3), 30, dtype=np.uint8)
+    original_copy = frame.copy()
+
+    reading = VitalsReading(
+        monitor_visible=True,
+        readable=True,
+        hr=82,
+        spo2=97,
+        bp_sys=124,
+        bp_dia=78,
+        monitor_box=[180, 120, 420, 380],
+        hr_box=[210, 150, 260, 230],
+        spo2_box=[270, 150, 320, 230],
+        bp_box=[330, 150, 390, 280],
+        notes="clear daytime view",
+    )
+    summary = format_vitals_summary(reading)
+    assert "HR: 82 bpm" in summary and "SpO2: 97%" in summary and "BP: 124/78 mmHg" in summary
+
+    annotated = annotate_vitals_frame(frame, reading, breaches=[])
+    assert annotated.shape == frame.shape
+    assert np.array_equal(frame, original_copy)  # original frame is not mutated
+    assert not np.array_equal(annotated, frame)  # overlays, boxes, and zoom inset drawn
+    jpeg = bgr_to_jpeg_bytes(annotated)
+    assert len(jpeg) > 1000
+
+    # Also verify unreadable frame with no boxes works cleanly
+    unreadable = VitalsReading(monitor_visible=True, readable=False, notes="night vision glare")
+    unreadable_summary = format_vitals_summary(unreadable)
+    assert "unreadable" in unreadable_summary.lower() and "night vision glare" in unreadable_summary
+    annotated_unreadable = annotate_vitals_frame(frame, unreadable)
+    assert annotated_unreadable.shape == frame.shape
+
+
+def test_vitals_hourly_summary_and_guaranteed_breach_alert(tmp_path: Path) -> None:
+    import numpy as np
+    from src.main import ICUBackupAgent
+
+    frame = np.full((720, 1280, 3), 40, dtype=np.uint8)
+    sent_alerts: list[dict] = []
+
+    class FakeNotifier:
+        async def send(self, **kwargs):
+            sent_alerts.append(kwargs)
+            return {"fake": "ok"}
+
+    class FakeStream:
+        def get_latest_frame(self):
+            return (1.0, frame)
+
+    class FakeVision:
+        def __init__(self, readings: list[VitalsReading]) -> None:
+            self._readings = list(readings)
+            self.quota = DailyQuotaTracker(daily_budget=220)
+
+        def read_vitals(self, _frame):
+            self.quota.record()
+            return self._readings.pop(0)
+
+    normal = VitalsReading(
+        monitor_visible=True,
+        readable=True,
+        hr=76,
+        spo2=98,
+        bp_sys=120,
+        bp_dia=78,
+        monitor_box=[200, 100, 450, 360],
+        hr_box=[220, 120, 270, 200],
+        spo2_box=[280, 120, 330, 200],
+        bp_box=[340, 120, 410, 260],
+    )
+    breached = VitalsReading(
+        monitor_visible=True,
+        readable=True,
+        hr=132,
+        spo2=88,
+        bp_sys=122,
+        bp_dia=80,
+        monitor_box=[200, 100, 450, 360],
+        hr_box=[220, 120, 270, 200],
+        spo2_box=[280, 120, 330, 200],
+    )
+
+    agent = ICUBackupAgent.__new__(ICUBackupAgent)
+    agent.cfg = {
+        "vitals": {
+            "enabled": True,
+            "summary_interval_sec": 3600,
+            "summary_priority": "low",
+            "consecutive_breaches_to_alert": 1,
+            "alert_cooldown_sec": 300,
+            "thresholds": {
+                "hr_min": 55,
+                "hr_max": 115,
+                "spo2_min": 92,
+                "bp_sys_min": 90,
+                "bp_sys_max": 160,
+                "bp_dia_min": 55,
+                "bp_dia_max": 100,
+            },
+        }
+    }
+    agent.store = MonitorStore(db_path=tmp_path / "vitals_test.db")
+    agent.notifier = FakeNotifier()
+    agent.stream = FakeStream()
+    agent.vision = FakeVision([normal, normal, breached, normal, normal])
+    agent._vitals_breach_streak = 0
+    agent._last_vitals_alert_ts = 0.0
+    agent._last_vitals_summary_ts = 0.0
+
+    async def scenario() -> None:
+        # 1. Startup check (t=1000) -> sends initial hourly summary with annotated image
+        await agent._run_vitals_check(reason="scheduled", now=1000.0)
+        assert len(sent_alerts) == 1
+        assert sent_alerts[0]["title"] == "Hourly Vitals Update"
+        assert sent_alerts[0]["priority"] == "low"
+        assert sent_alerts[0]["image_jpeg"] is not None
+
+        # 2. 10 min later (t=1600) -> normal vitals, no summary yet
+        await agent._run_vitals_check(reason="scheduled", now=1600.0)
+        assert len(sent_alerts) == 1
+
+        # 3. 20 min later (t=2200) -> threshold breach MUST immediately send urgent alert (no double summary)
+        await agent._run_vitals_check(reason="scheduled", now=2200.0)
+        assert len(sent_alerts) == 2
+        assert sent_alerts[1]["title"] == "Abnormal Vitals Detected"
+        assert sent_alerts[1]["priority"] == "urgent"
+        assert "High HR" in sent_alerts[1]["message"] and "Low SpO2" in sent_alerts[1]["message"]
+        assert sent_alerts[1]["image_jpeg"] is not None
+
+        # 4. 30 min after breach (t=4000) -> normal, still within 1 hour of last vitals notification
+        await agent._run_vitals_check(reason="scheduled", now=4000.0)
+        assert len(sent_alerts) == 2
+
+        # 5. 1 hour after breach (t=5800) -> sends next hourly vitals summary with annotated image
+        await agent._run_vitals_check(reason="scheduled", now=5800.0)
+        assert len(sent_alerts) == 3
+        assert sent_alerts[2]["title"] == "Hourly Vitals Update"
+        assert sent_alerts[2]["priority"] == "low"
+        assert sent_alerts[2]["image_jpeg"] is not None
+
+    asyncio.run(scenario())

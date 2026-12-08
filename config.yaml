@@ -17,12 +17,14 @@ camera:
 vitals:
   enabled: true
   poll_interval_sec: 600
-  consecutive_breaches_to_alert: 2   # Require N consecutive abnormal reads to filter misreads
+  summary_interval_sec: 3600         # Send an annotated vitals update every 1 hour (0 to disable)
+  summary_priority: "low"            # Keep routine hourly updates quiet ("low" or "default")
+  consecutive_breaches_to_alert: 1   # Always send an urgent alert immediately on any threshold breach
   alert_cooldown_sec: 300
   thresholds:
     hr_min: 55
     hr_max: 115
-    spo2_min: 92
+    spo2_min: 87
     bp_sys_min: 90
     bp_sys_max: 160
     bp_dia_min: 55

@@ -33,6 +33,22 @@ class VitalsReading(BaseModel):
     spo2: int | None = Field(default=None, description="Oxygen saturation SpO2 (%), or null if unreadable.")
     bp_sys: int | None = Field(default=None, description="Systolic blood pressure (mmHg), or null if unreadable.")
     bp_dia: int | None = Field(default=None, description="Diastolic blood pressure (mmHg), or null if unreadable.")
+    monitor_box: list[int] | None = Field(
+        default=None,
+        description="Bounding box [ymin, xmin, ymax, xmax] (0-1000 normalized) of the patient monitor screen, or null.",
+    )
+    hr_box: list[int] | None = Field(
+        default=None,
+        description="Bounding box [ymin, xmin, ymax, xmax] (0-1000 normalized) of the HR digits read as `hr`, or null.",
+    )
+    spo2_box: list[int] | None = Field(
+        default=None,
+        description="Bounding box [ymin, xmin, ymax, xmax] (0-1000 normalized) of the SpO2 digits read as `spo2`, or null.",
+    )
+    bp_box: list[int] | None = Field(
+        default=None,
+        description="Bounding box [ymin, xmin, ymax, xmax] (0-1000 normalized) of the BP digits read as `bp_sys`/`bp_dia`, or null.",
+    )
     notes: str = Field(
         default="",
         description="Brief reason if unreadable (e.g. 'night vision glare', 'caregiver blocking') or brief observation.",
@@ -128,8 +144,8 @@ def evaluate_vitals_breaches(reading: VitalsReading, thresholds: dict[str, Any])
             breaches.append(f"High HR: {reading.hr} bpm (> {thresholds.get('hr_max', 115)})")
 
     if reading.spo2 is not None:
-        if reading.spo2 < thresholds.get("spo2_min", 92):
-            breaches.append(f"Low SpO2: {reading.spo2}% (< {thresholds.get('spo2_min', 92)}%)")
+        if reading.spo2 < thresholds.get("spo2_min", 87):
+            breaches.append(f"Low SpO2: {reading.spo2}% (< {thresholds.get('spo2_min', 87)}%)")
 
     if reading.bp_sys is not None:
         if reading.bp_sys < thresholds.get("bp_sys_min", 90):
@@ -144,6 +160,354 @@ def evaluate_vitals_breaches(reading: VitalsReading, thresholds: dict[str, Any])
             breaches.append(f"High BP Dia: {reading.bp_dia} (> {thresholds.get('bp_dia_max', 100)})")
 
     return breaches
+
+
+def format_vitals_summary(
+    reading: VitalsReading,
+    breaches: Sequence[str] | None = None,
+) -> str:
+    """Build a concise human-readable summary of what Gemini recognized."""
+    parts: list[str] = []
+    if reading.readable:
+        parts.append(f"HR: {reading.hr} bpm" if reading.hr is not None else "HR: --")
+        parts.append(f"SpO2: {reading.spo2}%" if reading.spo2 is not None else "SpO2: --")
+        if reading.bp_sys is not None and reading.bp_dia is not None:
+            parts.append(f"BP: {reading.bp_sys}/{reading.bp_dia} mmHg")
+        elif reading.bp_sys is not None:
+            parts.append(f"BP: {reading.bp_sys}/-- mmHg")
+        elif reading.bp_dia is not None:
+            parts.append(f"BP: --/{reading.bp_dia} mmHg")
+        else:
+            parts.append("BP: --")
+        summary = " | ".join(parts)
+    elif reading.monitor_visible:
+        summary = "Monitor visible, digits unreadable"
+    else:
+        summary = "Patient monitor not visible in frame"
+
+    if breaches:
+        summary = f"BREACH: {'; '.join(breaches)} | Recognized: {summary}"
+    if reading.notes:
+        summary = f"{summary} | Notes: {reading.notes}"
+    return summary
+
+
+def _parse_norm_box(
+    box: Sequence[int] | None, width: int, height: int
+) -> tuple[int, int, int, int] | None:
+    """Convert normalized [ymin, xmin, ymax, xmax] (0-1000) to pixel (x1, y1, x2, y2)."""
+    if not box or len(box) != 4:
+        return None
+    try:
+        ymin, xmin, ymax, xmax = (int(v) for v in box)
+    except (TypeError, ValueError):
+        return None
+    ymin = max(0, min(1000, ymin))
+    xmin = max(0, min(1000, xmin))
+    ymax = max(0, min(1000, ymax))
+    xmax = max(0, min(1000, xmax))
+    if ymax <= ymin or xmax <= xmin:
+        return None
+    x1 = int(round(xmin * width / 1000.0))
+    y1 = int(round(ymin * height / 1000.0))
+    x2 = int(round(xmax * width / 1000.0))
+    y2 = int(round(ymax * height / 1000.0))
+    if (x2 - x1) < 2 or (y2 - y1) < 2:
+        return None
+    return (x1, y1, x2, y2)
+
+
+def _draw_label_pill(
+    img: np.ndarray,
+    text: str,
+    x: int,
+    y: int,
+    *,
+    bg_bgr: tuple[int, int, int],
+    fg_bgr: tuple[int, int, int] = (255, 255, 255),
+    font_scale: float = 0.6,
+    thickness: int = 2,
+) -> None:
+    """Draw a high-contrast text label pill clamped inside image bounds."""
+    h, w = img.shape[:2]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (tw, th), baseline = cv2.getTextSize(text, font, font_scale, thickness)
+    pad_x, pad_y = 6, 4
+    box_w = tw + 2 * pad_x
+    box_h = th + baseline + 2 * pad_y
+
+    bx1 = max(0, min(w - box_w, x))
+    by1 = max(0, min(h - box_h, y))
+    bx2 = min(w, bx1 + box_w)
+    by2 = min(h, by1 + box_h)
+
+    cv2.rectangle(img, (bx1, by1), (bx2, by2), bg_bgr, -1)
+    cv2.putText(
+        img,
+        text,
+        (bx1 + pad_x, by1 + pad_y + th),
+        font,
+        font_scale,
+        fg_bgr,
+        thickness,
+        cv2.LINE_AA,
+    )
+
+
+def annotate_vitals_frame(
+    frame_bgr: np.ndarray,
+    reading: VitalsReading,
+    *,
+    thresholds: dict[str, Any] | None = None,
+    breaches: Sequence[str] | None = None,
+    max_width: int = 1600,
+) -> np.ndarray:
+    """Render bounding boxes, a zoomed monitor inset, and a top HUD showing what Gemini recognized."""
+    canvas = frame_bgr.copy()
+    h, w = canvas.shape[:2]
+    if w > max_width:
+        scale = max_width / float(w)
+        canvas = cv2.resize(canvas, (max_width, int(h * scale)), interpolation=cv2.INTER_AREA)
+        h, w = canvas.shape[:2]
+
+    # Keep a clean copy before drawing full-frame boxes so the zoomed monitor crop is crisp.
+    clean_base = canvas.copy()
+
+    breach_list = (
+        list(breaches)
+        if breaches is not None
+        else (evaluate_vitals_breaches(reading, thresholds) if thresholds is not None else [])
+    )
+    hr_breached = any("HR" in b for b in breach_list)
+    spo2_breached = any("SpO2" in b for b in breach_list)
+    bp_breached = any("BP" in b for b in breach_list)
+
+    # BGR colors
+    color_red = (45, 45, 240)
+    color_green = (70, 210, 80)
+    color_cyan = (235, 200, 45)
+    color_yellow = (45, 205, 250)
+    color_amber = (35, 165, 245)
+    color_monitor = (230, 230, 230)
+
+    # Build recognized metric overlays: (box_norm, label, bgr_color)
+    metric_items: list[tuple[Sequence[int] | None, str, tuple[int, int, int]]] = []
+    if reading.readable and reading.hr is not None:
+        metric_items.append(
+            (reading.hr_box, f"HR: {reading.hr} bpm", color_red if hr_breached else color_green)
+        )
+    if reading.readable and reading.spo2 is not None:
+        metric_items.append(
+            (reading.spo2_box, f"SpO2: {reading.spo2}%", color_red if spo2_breached else color_cyan)
+        )
+    if reading.readable and (reading.bp_sys is not None or reading.bp_dia is not None):
+        bp_s = str(reading.bp_sys) if reading.bp_sys is not None else "--"
+        bp_d = str(reading.bp_dia) if reading.bp_dia is not None else "--"
+        metric_items.append(
+            (reading.bp_box, f"BP: {bp_s}/{bp_d}", color_red if bp_breached else color_yellow)
+        )
+
+    line_thick = max(2, int(round(w / 550.0)))
+    font_scale = max(0.48, min(0.85, w / 1800.0))
+
+    # 1. Draw monitor screen box on full frame
+    mon_px = _parse_norm_box(reading.monitor_box, w, h)
+    if mon_px is not None:
+        mx1, my1, mx2, my2 = mon_px
+        cv2.rectangle(canvas, (mx1, my1), (mx2, my2), color_monitor, max(2, line_thick))
+        _draw_label_pill(
+            canvas,
+            "Monitor",
+            mx1,
+            max(0, my1 - 26),
+            bg_bgr=(50, 50, 50),
+            fg_bgr=color_monitor,
+            font_scale=font_scale * 0.9,
+            thickness=1,
+        )
+
+    # 2. Draw each recognized vital box + label on full frame
+    for box_norm, label, color in metric_items:
+        px = _parse_norm_box(box_norm, w, h)
+        if px is None:
+            continue
+        x1, y1, x2, y2 = px
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, line_thick)
+        _draw_label_pill(
+            canvas,
+            label,
+            x1,
+            max(0, y1 - 26),
+            bg_bgr=color,
+            fg_bgr=(15, 15, 15) if color in (color_green, color_cyan, color_yellow) else (255, 255, 255),
+            font_scale=font_scale * 0.9,
+            thickness=2,
+        )
+
+    # 3. Top HUD banner showing exact recognized values, status, and legend
+    banner_lines: list[tuple[str, tuple[int, int, int]]] = []
+    if breach_list:
+        status_tag = "BREACH"
+        status_color = color_red
+    elif reading.readable:
+        status_tag = "VITALS OK"
+        status_color = color_green
+    elif reading.monitor_visible:
+        status_tag = "UNREADABLE"
+        status_color = color_amber
+    else:
+        status_tag = "NO MONITOR"
+        status_color = color_amber
+
+    hr_txt = f"{reading.hr} bpm" if (reading.readable and reading.hr is not None) else "--"
+    spo2_txt = f"{reading.spo2}%" if (reading.readable and reading.spo2 is not None) else "--"
+    if reading.readable and (reading.bp_sys is not None or reading.bp_dia is not None):
+        bp_txt = f"{reading.bp_sys or '--'}/{reading.bp_dia or '--'} mmHg"
+    else:
+        bp_txt = "--"
+
+    banner_lines.append(
+        (f"Gemini Recognized ->  HR: {hr_txt}  |  SpO2: {spo2_txt}  |  BP: {bp_txt}", (245, 245, 245))
+    )
+    if breach_list:
+        banner_lines.append((f"ALERT: {'; '.join(breach_list)}"[:120], (110, 120, 255)))
+    elif reading.notes:
+        banner_lines.append((f"Notes: {reading.notes}"[:120], (210, 210, 210)))
+    else:
+        banner_lines.append(
+            ("Boxes: Green=HR  Cyan=SpO2  Yellow=BP  Red=Breach", (195, 195, 195))
+        )
+
+    banner_font_scale = max(0.50, min(0.78, w / 1700.0))
+    line_step = int(round(30 * (banner_font_scale / 0.6)))
+    banner_h = min(h // 3, 18 + line_step * len(banner_lines))
+
+    overlay = canvas.copy()
+    cv2.rectangle(overlay, (0, 0), (w, banner_h), (18, 20, 24), -1)
+    cv2.addWeighted(overlay, 0.78, canvas, 0.22, 0, canvas)
+
+    # Status badge on left of banner
+    _draw_label_pill(
+        canvas,
+        status_tag,
+        10,
+        10,
+        bg_bgr=status_color,
+        fg_bgr=(15, 15, 15) if status_color in (color_green, color_amber) else (255, 255, 255),
+        font_scale=banner_font_scale,
+        thickness=2,
+    )
+    (badge_w, _), _ = cv2.getTextSize(status_tag, cv2.FONT_HERSHEY_SIMPLEX, banner_font_scale, 2)
+    text_x = badge_w + 32
+    y_cursor = 10 + int(round(line_step * 0.75))
+    for idx, (line_text, line_color) in enumerate(banner_lines):
+        cv2.putText(
+            canvas,
+            line_text,
+            (text_x if idx == 0 else 12, y_cursor),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            banner_font_scale * (1.0 if idx == 0 else 0.88),
+            line_color,
+            2 if idx == 0 else 1,
+            cv2.LINE_AA,
+        )
+        y_cursor += line_step
+
+    # 4. Zoomed Picture-in-Picture inset of the monitor when monitor is small in the room view
+    if mon_px is not None:
+        mx1, my1, mx2, my2 = mon_px
+        mw = mx2 - mx1
+        mh = my2 - my1
+        if mw > 10 and mh > 10 and (mw < int(w * 0.55) or mh < int(h * 0.55)):
+            pad_x = max(8, int(round(mw * 0.12)))
+            pad_y = max(8, int(round(mh * 0.12)))
+            cx1 = max(0, mx1 - pad_x)
+            cy1 = max(0, my1 - pad_y)
+            cx2 = min(w, mx2 + pad_x)
+            cy2 = min(h, my2 + pad_y)
+            crop = clean_base[cy1:cy2, cx1:cx2]
+            ch, cw = crop.shape[:2]
+            if cw > 0 and ch > 0:
+                target_w = max(200, min(int(w * 0.40), 520))
+                zoom_scale = target_w / float(cw)
+                target_h = int(round(ch * zoom_scale))
+                max_inset_h = max(120, int((h - banner_h - 36) * 0.55))
+                if target_h > max_inset_h:
+                    zoom_scale = max_inset_h / float(ch)
+                    target_h = max_inset_h
+                    target_w = max(120, int(round(cw * zoom_scale)))
+
+                if target_w < w - 24 and target_h < h - banner_h - 36:
+                    inset = cv2.resize(crop, (target_w, target_h), interpolation=cv2.INTER_CUBIC)
+                    # Draw metric boxes translated into zoomed inset coordinates
+                    for box_norm, label, color in metric_items:
+                        px = _parse_norm_box(box_norm, w, h)
+                        if px is None:
+                            continue
+                        ix1 = int(round((px[0] - cx1) * zoom_scale))
+                        iy1 = int(round((px[1] - cy1) * zoom_scale))
+                        ix2 = int(round((px[2] - cx1) * zoom_scale))
+                        iy2 = int(round((px[3] - cy1) * zoom_scale))
+                        ix1 = max(0, min(target_w - 1, ix1))
+                        iy1 = max(0, min(target_h - 1, iy1))
+                        ix2 = max(0, min(target_w - 1, ix2))
+                        iy2 = max(0, min(target_h - 1, iy2))
+                        if ix2 > ix1 + 1 and iy2 > iy1 + 1:
+                            cv2.rectangle(inset, (ix1, iy1), (ix2, iy2), color, 2)
+                            _draw_label_pill(
+                                inset,
+                                label,
+                                ix1,
+                                max(0, iy1 - 22),
+                                bg_bgr=color,
+                                fg_bgr=(15, 15, 15)
+                                if color in (color_green, color_cyan, color_yellow)
+                                else (255, 255, 255),
+                                font_scale=0.52,
+                                thickness=1,
+                            )
+
+                    # Place inset on opposite horizontal side of monitor, just below top banner
+                    mon_center_x = (mx1 + mx2) / 2.0
+                    margin = 12
+                    hdr_h = 24
+                    if mon_center_x < w / 2.0:
+                        px_left = w - target_w - margin
+                    else:
+                        px_left = margin
+                    px_top = banner_h + margin
+
+                    if px_left >= 0 and (px_top + hdr_h + target_h) <= h - 4:
+                        cv2.rectangle(
+                            canvas,
+                            (px_left - 2, px_top - 2),
+                            (px_left + target_w + 2, px_top + hdr_h + target_h + 2),
+                            color_monitor,
+                            2,
+                        )
+                        cv2.rectangle(
+                            canvas,
+                            (px_left, px_top),
+                            (px_left + target_w, px_top + hdr_h),
+                            (25, 28, 34),
+                            -1,
+                        )
+                        cv2.putText(
+                            canvas,
+                            "Monitor Zoom (Gemini View)",
+                            (px_left + 8, px_top + 17),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.52,
+                            (235, 235, 235),
+                            1,
+                            cv2.LINE_AA,
+                        )
+                        canvas[
+                            px_top + hdr_h : px_top + hdr_h + target_h,
+                            px_left : px_left + target_w,
+                        ] = inset
+
+    return canvas
 
 
 class GeminiVisionAnalyzer:
@@ -184,6 +548,11 @@ class GeminiVisionAnalyzer:
             "- If the digits are blurred, too small, blocked by a person, or overexposed/bloomed into "
             "solid white blobs (common in infrared night vision), you MUST return readable=false and null "
             "for those fields. NEVER guess or hallucinate medical numbers.\n"
+            "BOUNDING BOXES (for visual verification overlay):\n"
+            "- All boxes use [ymin, xmin, ymax, xmax] integer coordinates normalized to 0-1000.\n"
+            "- If the patient monitor screen is visible, return its box in monitor_box.\n"
+            "- For each vital you successfully read (hr, spo2, bp_sys/bp_dia), return the tight box around "
+            "those exact digits on the monitor screen in hr_box, spo2_box, and bp_box; otherwise null.\n"
         )
 
         self.quota.record()

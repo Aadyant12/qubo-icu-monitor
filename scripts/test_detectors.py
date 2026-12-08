@@ -23,7 +23,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.audio_monitor import AudioMonitor
-from src.gemini_vision import GeminiVisionAnalyzer
+from src.gemini_vision import GeminiVisionAnalyzer, annotate_vitals_frame, evaluate_vitals_breaches
 from src.tube_guard import TubeGuard
 
 
@@ -97,9 +97,19 @@ def main() -> None:
         cfg = yaml.safe_load((PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8")) or {}
         model_name = str((cfg.get("vision") or {}).get("model", "gemini-3.5-flash-lite"))
         analyzer = GeminiVisionAnalyzer(model=model_name)
-        reading = analyzer.read_vitals(cv2.imread(str(frame_path)))
+        test_bgr = cv2.imread(str(frame_path))
+        reading = analyzer.read_vitals(test_bgr)
         print(f"  Model : {model_name}")
         print(f"  Result: {reading}")
+        if reading is not None:
+            thresholds = (cfg.get("vitals") or {}).get("thresholds", {})
+            breaches = evaluate_vitals_breaches(reading, thresholds)
+            annotated = annotate_vitals_frame(
+                test_bgr, reading, thresholds=thresholds, breaches=breaches
+            )
+            out_path = PROJECT_ROOT / "captures" / "test_vitals_annotated.jpg"
+            cv2.imwrite(str(out_path), annotated)
+            print(f"  Annotated image saved to: {out_path}")
     else:
         print("  [SKIP] Set GEMINI_API_KEY in `.env` to test Gemini Vision vitals reading.")
 

@@ -24,8 +24,10 @@ from dotenv import load_dotenv
 from src.audio_monitor import AudioEvent, AudioMonitor
 from src.gemini_vision import (
     GeminiVisionAnalyzer,
+    annotate_vitals_frame,
     bgr_to_jpeg_bytes,
     evaluate_vitals_breaches,
+    format_vitals_summary,
 )
 from src.notifier import AlertNotifier
 from src.session import SessionNotFoundError, build_authenticated_client
@@ -111,10 +113,11 @@ class ICUBackupAgent:
             on_audio_chunk=self._handle_audio_chunk,
         )
 
-        # Vitals debounce & live status heartbeat state
+        # Vitals debounce, periodic summary, & live status heartbeat state
         self._vitals_breach_streak = 0
         self._last_vitals_alert_ts = 0.0
         self._last_vitals_poll_ts = 0.0
+        self._last_vitals_summary_ts = 0.0
         self._last_heartbeat_ts = 0.0
         self._last_audio_summary = "waiting..."
         self._last_pose_summary = "waiting..."
@@ -159,7 +162,9 @@ class ICUBackupAgent:
             image_jpeg=jpeg,
         )
 
-    async def _run_vitals_check(self, *, reason: str = "scheduled") -> None:
+    async def _run_vitals_check(
+        self, *, reason: str = "scheduled", now: float | None = None
+    ) -> None:
         vitals_cfg = self.cfg.get("vitals", {})
         if not vitals_cfg.get("enabled", True) or self.vision is None:
             return
@@ -192,28 +197,62 @@ class ICUBackupAgent:
             f"(quota {self.vision.quota.used_today}/{self.vision.quota.daily_budget}) {reading.notes}"
         )
 
-        breaches = evaluate_vitals_breaches(reading, vitals_cfg.get("thresholds", {}))
+        thresholds = vitals_cfg.get("thresholds", {})
+        breaches = evaluate_vitals_breaches(reading, thresholds)
+        ts_now = time.time() if now is None else now
+        urgent_sent = False
+
         if breaches:
             self._vitals_breach_streak += 1
-            needed = int(vitals_cfg.get("consecutive_breaches_to_alert", 2))
+            needed = int(vitals_cfg.get("consecutive_breaches_to_alert", 1))
             cooldown = int(vitals_cfg.get("alert_cooldown_sec", 300))
-            now = time.time()
-            # On an immediate alarm-triggered read, alert right away; otherwise wait for consecutive breaches.
-            if (reason == "monitor_alarm" or self._vitals_breach_streak >= needed) and (
-                now - self._last_vitals_alert_ts >= cooldown
-            ):
-                self._last_vitals_alert_ts = now
+            # Always alert immediately on a monitor alarm or once consecutive breaches threshold is met.
+            should_alert = (reason == "monitor_alarm") or (
+                self._vitals_breach_streak >= needed
+                and (ts_now - self._last_vitals_alert_ts) >= cooldown
+            )
+            if should_alert:
+                self._last_vitals_alert_ts = ts_now
+                self._last_vitals_summary_ts = ts_now
+                urgent_sent = True
+                annotated = annotate_vitals_frame(
+                    frame, reading, thresholds=thresholds, breaches=breaches
+                )
                 await self._send_and_log(
                     alert_type="vitals",
                     priority="urgent",
                     title="Abnormal Vitals Detected",
-                    message="; ".join(breaches) + (f" | {reading.notes}" if reading.notes else ""),
+                    message=format_vitals_summary(reading, breaches=breaches),
                     tags="rotating_light,heart",
-                    frame_bgr=frame,
+                    frame_bgr=annotated,
                     meta=reading.model_dump(),
                 )
         else:
             self._vitals_breach_streak = 0
+
+        # Periodic vitals summary (default every 1 hour) with annotated photo showing Gemini's recognition
+        summary_interval = int(vitals_cfg.get("summary_interval_sec", 3600))
+        if (
+            not urgent_sent
+            and not breaches
+            and summary_interval > 0
+            and (self._last_vitals_summary_ts == 0.0 or (ts_now - self._last_vitals_summary_ts) >= summary_interval)
+        ):
+            self._last_vitals_summary_ts = ts_now
+            annotated = annotate_vitals_frame(
+                frame, reading, thresholds=thresholds, breaches=[]
+            )
+            title = "Hourly Vitals Update" if summary_interval == 3600 else "Periodic Vitals Update"
+            tags = "heart,white_check_mark" if reading.readable else "eyes,warning"
+            await self._send_and_log(
+                alert_type="vitals_summary",
+                priority=str(vitals_cfg.get("summary_priority", "low")),
+                title=title,
+                message=format_vitals_summary(reading),
+                tags=tags,
+                frame_bgr=annotated,
+                meta=reading.model_dump(),
+            )
 
     async def _audio_event_loop(self) -> None:
         while not self._stop_event.is_set():
