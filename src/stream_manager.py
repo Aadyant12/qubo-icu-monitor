@@ -49,6 +49,9 @@ class QuboStreamManager:
         self._frames: deque[tuple[float, np.ndarray]] = deque(maxlen=12)
         self._last_frame_ts: float = 0.0
         self._started_ts: float = 0.0
+        self._last_error_code: str | None = None
+        self._last_error_message: str | None = None
+        self._last_error_ts: float = 0.0
 
         self._qubopy_proc: subprocess.Popen[bytes] | None = None
         self._ffmpeg_proc: subprocess.Popen[bytes] | None = None
@@ -93,6 +96,16 @@ class QuboStreamManager:
     def seconds_since_last_frame(self) -> float:
         ref = self._last_frame_ts or self._started_ts
         return max(0.0, time.time() - ref) if ref else 0.0
+
+    def get_last_error(self) -> tuple[str | None, str | None, float]:
+        """Return (error_code, error_message, timestamp) for the latest active stream error."""
+        with self._lock:
+            return self._last_error_code, self._last_error_message, self._last_error_ts
+
+    def is_stream_limit_reached(self) -> bool:
+        """Return True if Qubo is currently rejecting stream mints with ERR_STM_003."""
+        with self._lock:
+            return self._last_error_code == "ERR_STM_003"
 
     def _terminate_children(self) -> None:
         for proc in (self._ffmpeg_proc, self._qubopy_proc):
@@ -234,6 +247,27 @@ class QuboStreamManager:
                 print(f"[INFO] Stream ended; reconnecting in {self.reconnect_delay_sec}s...")
                 self._stop_event.wait(self.reconnect_delay_sec)
 
+    def _inspect_stderr_line(self, label: str, line: str, *, now: float | None = None) -> None:
+        """Track notable stream errors (such as Qubo ERR_STM_003 device stream limit)."""
+        if label != "qubopy":
+            return
+        ts = time.time() if now is None else now
+        if "ERR_STM_003" in line or "Device stream limit reached" in line:
+            with self._lock:
+                self._last_error_code = "ERR_STM_003"
+                self._last_error_message = line
+                self._last_error_ts = ts
+        elif "ERR_AUTH_002" in line or "Authentication Error" in line:
+            with self._lock:
+                self._last_error_code = "ERR_AUTH_002"
+                self._last_error_message = line
+                self._last_error_ts = ts
+        elif "Stream mint failed" in line:
+            with self._lock:
+                self._last_error_code = "STREAM_MINT_FAILED"
+                self._last_error_message = line
+                self._last_error_ts = ts
+
     def _drain_stderr(self, err_pipe, label: str) -> None:
         if err_pipe is None:
             return
@@ -244,6 +278,7 @@ class QuboStreamManager:
                     continue
                 if "Could not find ref with POC" in line or "Error constructing the frame RPS" in line:
                     continue
+                self._inspect_stderr_line(label, line)
                 print(f"[{label}] {line}")
         except Exception:
             pass
@@ -281,6 +316,9 @@ class QuboStreamManager:
                         with self._lock:
                             self._frames.append((now, frame))
                             self._last_frame_ts = now
+                            self._last_error_code = None
+                            self._last_error_message = None
+                            self._last_error_ts = 0.0
         except Exception as exc:
             if not self._stop_event.is_set():
                 print(f"[WARN] Video reader stopped: {exc}")

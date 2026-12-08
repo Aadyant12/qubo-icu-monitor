@@ -354,8 +354,11 @@ def test_vitals_hourly_summary_and_guaranteed_breach_alert(tmp_path: Path) -> No
             return {"fake": "ok"}
 
     class FakeStream:
+        def __init__(self) -> None:
+            self.frame_ts = 1000.0
+
         def get_latest_frame(self):
-            return (1.0, frame)
+            return (self.frame_ts, frame)
 
     class FakeVision:
         def __init__(self, readings: list[VitalsReading]) -> None:
@@ -419,6 +422,7 @@ def test_vitals_hourly_summary_and_guaranteed_breach_alert(tmp_path: Path) -> No
 
     async def scenario() -> None:
         # 1. Startup check (t=1000) -> sends initial hourly summary with annotated image
+        agent.stream.frame_ts = 999.0
         await agent._run_vitals_check(reason="scheduled", now=1000.0)
         assert len(sent_alerts) == 1
         assert sent_alerts[0]["title"] == "Hourly Vitals Update"
@@ -426,10 +430,12 @@ def test_vitals_hourly_summary_and_guaranteed_breach_alert(tmp_path: Path) -> No
         assert sent_alerts[0]["image_jpeg"] is not None
 
         # 2. 10 min later (t=1600) -> normal vitals, no summary yet
+        agent.stream.frame_ts = 1599.0
         await agent._run_vitals_check(reason="scheduled", now=1600.0)
         assert len(sent_alerts) == 1
 
         # 3. 20 min later (t=2200) -> threshold breach MUST immediately send urgent alert (no double summary)
+        agent.stream.frame_ts = 2199.0
         await agent._run_vitals_check(reason="scheduled", now=2200.0)
         assert len(sent_alerts) == 2
         assert sent_alerts[1]["title"] == "Abnormal Vitals Detected"
@@ -438,10 +444,12 @@ def test_vitals_hourly_summary_and_guaranteed_breach_alert(tmp_path: Path) -> No
         assert sent_alerts[1]["image_jpeg"] is not None
 
         # 4. 30 min after breach (t=4000) -> normal, still within 1 hour of last vitals notification
+        agent.stream.frame_ts = 3999.0
         await agent._run_vitals_check(reason="scheduled", now=4000.0)
         assert len(sent_alerts) == 2
 
         # 5. 1 hour after breach (t=5800) -> sends next hourly vitals summary with annotated image
+        agent.stream.frame_ts = 5799.0
         await agent._run_vitals_check(reason="scheduled", now=5800.0)
         assert len(sent_alerts) == 3
         assert sent_alerts[2]["title"] == "Hourly Vitals Update"
@@ -449,3 +457,168 @@ def test_vitals_hourly_summary_and_guaranteed_breach_alert(tmp_path: Path) -> No
         assert sent_alerts[2]["image_jpeg"] is not None
 
     asyncio.run(scenario())
+
+
+def test_vitals_check_skips_stale_frame(tmp_path: Path) -> None:
+    import numpy as np
+    from src.main import ICUBackupAgent
+
+    frame = np.full((360, 640, 3), 25, dtype=np.uint8)
+    calls = 0
+
+    class FakeStream:
+        def get_latest_frame(self):
+            return (1000.0, frame)
+
+    class FakeVision:
+        def __init__(self) -> None:
+            self.quota = DailyQuotaTracker(daily_budget=220)
+
+        def read_vitals(self, _frame):
+            nonlocal calls
+            calls += 1
+            self.quota.record()
+            return VitalsReading(monitor_visible=True, readable=True, hr=75, spo2=98)
+
+    agent = ICUBackupAgent.__new__(ICUBackupAgent)
+    agent.cfg = {"vitals": {"enabled": True, "max_frame_age_sec": 30}}
+    agent.store = MonitorStore(db_path=tmp_path / "stale_vitals.db")
+    agent.notifier = AlertNotifier(dry_run=True)
+    agent.stream = FakeStream()
+    agent.vision = FakeVision()
+    agent._vitals_breach_streak = 0
+    agent._last_vitals_alert_ts = 0.0
+    agent._last_vitals_summary_ts = 0.0
+
+    # Frame is 120s old (> 30s) -> must be skipped without calling Gemini
+    asyncio.run(agent._run_vitals_check(reason="scheduled", now=1120.0))
+    assert calls == 0
+    assert agent.vision.quota.used_today == 0
+
+
+def test_stream_manager_detects_err_stm_003_and_watchdog_notifies_via_ntfy(tmp_path: Path) -> None:
+    from src.main import ICUBackupAgent
+    from src.stream_manager import QuboStreamManager
+
+    mgr = QuboStreamManager(device_id="dev-123")
+    assert mgr.is_stream_limit_reached() is False
+
+    mgr._inspect_stderr_line(
+        "qubopy",
+        "Stream mint failed (Qubo API error (HTTP 400: ERR_STM_003 - Device stream limit reached) on POST ...); retrying in 30s...",
+        now=500.0,
+    )
+    assert mgr.is_stream_limit_reached() is True
+    code, msg, ts = mgr.get_last_error()
+    assert code == "ERR_STM_003"
+    assert "Device stream limit reached" in (msg or "")
+    assert ts == 500.0
+
+    # Now verify ICUBackupAgent._check_stream_health dispatches ntfy-only alerts & reminders
+    sent_alerts: list[dict] = []
+
+    class FakeNotifier:
+        async def send(self, **kwargs):
+            sent_alerts.append(kwargs)
+            return {"ntfy": "ok"}
+
+    class FakeStream:
+        def __init__(self) -> None:
+            self.gap = 60.0
+            self.limit_reached = True
+
+        def seconds_since_last_frame(self) -> float:
+            return self.gap
+
+        def is_stream_limit_reached(self) -> bool:
+            return self.limit_reached
+
+        def get_last_error(self):
+            return ("ERR_STM_003", "Device stream limit reached", 500.0) if self.limit_reached else (None, None, 0.0)
+
+    agent = ICUBackupAgent.__new__(ICUBackupAgent)
+    agent.cfg = {
+        "camera": {
+            "stream_offline_alert_min": 5,
+            "stream_offline_reminder_min": 30,
+        }
+    }
+    agent.store = MonitorStore(db_path=tmp_path / "watchdog.db")
+    agent.notifier = FakeNotifier()
+    agent.stream = FakeStream()
+    agent._stream_offline_alerted = False
+    agent._last_stream_offline_alert_ts = 0.0
+
+    async def scenario() -> None:
+        # 1. Under 5 min -> no alert
+        await agent._check_stream_health(now=1000.0)
+        assert len(sent_alerts) == 0
+
+        # 2. At 5 min with ERR_STM_003 -> ntfy-only alert asking to clear Qubo app from background
+        agent.stream.gap = 305.0
+        await agent._check_stream_health(now=1300.0)
+        assert len(sent_alerts) == 1
+        assert sent_alerts[0]["channels"] == ("ntfy",)
+        assert "ERR_STM_003" in sent_alerts[0]["message"]
+        assert "background" in sent_alerts[0]["message"].lower()
+
+        # 3. 10 min later -> still within 30-min reminder window, no duplicate
+        agent.stream.gap = 905.0
+        await agent._check_stream_health(now=1900.0)
+        assert len(sent_alerts) == 1
+
+        # 4. 30 min after first alert -> reminder fires via ntfy
+        agent.stream.gap = 2105.0
+        await agent._check_stream_health(now=3100.0)
+        assert len(sent_alerts) == 2
+        assert sent_alerts[1]["channels"] == ("ntfy",)
+
+        # 5. Stream recovers -> alert state resets
+        agent.stream.gap = 1.0
+        agent.stream.limit_reached = False
+        await agent._check_stream_health(now=3120.0)
+        assert agent._stream_offline_alerted is False
+
+        # 6. Generic outage without ERR_STM_003 -> still alerts via ntfy asking to clear app from background
+        agent.stream.gap = 310.0
+        await agent._check_stream_health(now=3500.0)
+        assert len(sent_alerts) == 3
+        assert sent_alerts[2]["channels"] == ("ntfy",)
+        assert "background" in sent_alerts[2]["message"].lower()
+
+    asyncio.run(scenario())
+
+
+def test_notifier_channels_filter_only_invokes_selected_channel(monkeypatch) -> None:
+    called: list[str] = []
+
+    notifier = AlertNotifier(
+        ntfy_enabled=True,
+        whatsapp_enabled=True,
+        macos_desktop_enabled=True,
+        ntfy_topic="test-topic",
+        whatsapp_recipients=parse_whatsapp_recipients("+15551234567:abc"),
+        dry_run=False,
+    )
+
+    async def fake_ntfy(**_kwargs) -> str:
+        called.append("ntfy")
+        return "ok"
+
+    async def fake_wa(**_kwargs) -> str:
+        called.append("whatsapp")
+        return "sent:1"
+
+    def fake_macos(*_args) -> str:
+        called.append("macos")
+        return "ok"
+
+    monkeypatch.setattr(notifier, "_send_ntfy", fake_ntfy)
+    monkeypatch.setattr(notifier, "_send_whatsapp_all", fake_wa)
+    monkeypatch.setattr(notifier, "_send_macos", fake_macos)
+
+    res = asyncio.run(
+        notifier.send(title="Stream Limit", message="Clear app", priority="default", channels=("ntfy",))
+    )
+    assert res == {"ntfy": "ok"}
+    assert called == ["ntfy"]

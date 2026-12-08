@@ -69,15 +69,18 @@ class AlertNotifier:
         tags: str = "warning",
         image_jpeg: bytes | None = None,
         image_filename: str = "snapshot.jpg",
+        channels: Sequence[str] | None = None,
     ) -> dict[str, str]:
-        """Send an alert across all enabled channels; returns per-channel status dict."""
+        """Send an alert across enabled channels (or a subset when `channels` is specified)."""
         if self.dry_run:
             img_note = f" (+ {len(image_jpeg)}B photo)" if image_jpeg else ""
-            print(f"[DRY-RUN ALERT][{priority.upper()}] {title}: {message}{img_note}")
+            ch_note = f" [{','.join(channels)}]" if channels is not None else ""
+            print(f"[DRY-RUN ALERT][{priority.upper()}]{ch_note} {title}: {message}{img_note}")
             return {"dry_run": "ok"}
 
+        allowed = set(channels) if channels is not None else None
         tasks: dict[str, asyncio.Future[str] | asyncio.Task[str]] = {}
-        if self.ntfy_enabled and self.ntfy_topic:
+        if (allowed is None or "ntfy" in allowed) and self.ntfy_enabled and self.ntfy_topic:
             tasks["ntfy"] = asyncio.create_task(
                 self._send_ntfy(
                     title=title,
@@ -88,11 +91,11 @@ class AlertNotifier:
                     image_filename=image_filename,
                 )
             )
-        if self.whatsapp_enabled and self.whatsapp_recipients:
+        if (allowed is None or "whatsapp" in allowed) and self.whatsapp_enabled and self.whatsapp_recipients:
             tasks["whatsapp"] = asyncio.create_task(
                 self._send_whatsapp_all(title=title, message=message, priority=priority)
             )
-        if self.macos_desktop_enabled and sys.platform == "darwin":
+        if (allowed is None or "macos" in allowed) and self.macos_desktop_enabled and sys.platform == "darwin":
             tasks["macos"] = asyncio.create_task(
                 asyncio.to_thread(self._send_macos, title, message, priority)
             )

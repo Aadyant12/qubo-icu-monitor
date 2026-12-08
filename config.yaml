@@ -9,7 +9,8 @@ camera:
   device_id: ""
   quality: "high"
   reconnect_delay_sec: 5
-  stream_offline_alert_min: 5        # Alert if stream stays offline > N minutes
+  stream_offline_alert_min: 5        # Alert via ntfy if stream stays unavailable > N minutes
+  stream_offline_reminder_min: 30    # Repeat ntfy reminder every N minutes while still unavailable (0 to disable)
 
 # Vitals Monitoring (Pan/Tilt-Proof: Gemini dynamically locates the monitor screen)
 # Default 600s (10 min) = ~144 requests/day, comfortably within Gemini's free tier.
@@ -17,6 +18,7 @@ camera:
 vitals:
   enabled: true
   poll_interval_sec: 600
+  max_frame_age_sec: 30              # Skip vitals checks if latest video frame is older than N seconds
   summary_interval_sec: 3600         # Send an annotated vitals update every 1 hour (0 to disable)
   summary_priority: "low"            # Keep routine hourly updates quiet ("low" or "default")
   consecutive_breaches_to_alert: 1   # Always send an urgent alert immediately on any threshold breach

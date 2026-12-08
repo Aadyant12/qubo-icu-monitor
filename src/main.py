@@ -16,7 +16,7 @@ import signal
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import yaml
 from dotenv import load_dotenv
@@ -122,6 +122,7 @@ class ICUBackupAgent:
         self._last_audio_summary = "waiting..."
         self._last_pose_summary = "waiting..."
         self._stream_offline_alerted = False
+        self._last_stream_offline_alert_ts = 0.0
         self._stop_event = asyncio.Event()
 
     def _handle_audio_chunk(self, pcm_float32) -> None:
@@ -144,6 +145,7 @@ class ICUBackupAgent:
         tags: str,
         frame_bgr=None,
         meta: dict[str, Any] | None = None,
+        channels: Sequence[str] | None = None,
     ) -> None:
         jpeg = bgr_to_jpeg_bytes(frame_bgr) if frame_bgr is not None else None
         self.store.log_alert(
@@ -154,13 +156,16 @@ class ICUBackupAgent:
             meta=meta,
         )
         print(f"[ALERT][{priority.upper()}] {title} — {message}")
-        await self.notifier.send(
-            title=title,
-            message=message,
-            priority=priority,
-            tags=tags,
-            image_jpeg=jpeg,
-        )
+        send_kwargs: dict[str, Any] = {
+            "title": title,
+            "message": message,
+            "priority": priority,
+            "tags": tags,
+            "image_jpeg": jpeg,
+        }
+        if channels is not None:
+            send_kwargs["channels"] = channels
+        await self.notifier.send(**send_kwargs)
 
     async def _run_vitals_check(
         self, *, reason: str = "scheduled", now: float | None = None
@@ -172,7 +177,15 @@ class ICUBackupAgent:
         latest = self.stream.get_latest_frame()
         if latest is None:
             return
-        _ts, frame = latest
+        frame_ts, frame = latest
+        ts_now = time.time() if now is None else now
+        max_frame_age_sec = float(vitals_cfg.get("max_frame_age_sec", 30.0))
+        if max_frame_age_sec > 0 and (ts_now - frame_ts) > max_frame_age_sec:
+            print(
+                f"[INFO] Skipping vitals read ({reason}): latest frame is stale "
+                f"({int(ts_now - frame_ts)}s old)."
+            )
+            return
 
         try:
             reading = await asyncio.to_thread(self.vision.read_vitals, frame)
@@ -199,7 +212,6 @@ class ICUBackupAgent:
 
         thresholds = vitals_cfg.get("thresholds", {})
         breaches = evaluate_vitals_breaches(reading, thresholds)
-        ts_now = time.time() if now is None else now
         urgent_sent = False
 
         if breaches:
@@ -307,36 +319,78 @@ class ICUBackupAgent:
                 # Trigger an immediate Gemini vitals check alongside the alarm beep!
                 await self._run_vitals_check(reason="monitor_alarm")
 
+    async def _check_stream_health(self, *, now: float | None = None) -> float:
+        """Watch stream freshness and send ntfy alerts when unavailable or hitting ERR_STM_003."""
+        cam_cfg = self.cfg.get("camera", {})
+        offline_limit_sec = int(cam_cfg.get("stream_offline_alert_min", 5)) * 60
+        reminder_interval_sec = int(cam_cfg.get("stream_offline_reminder_min", 30)) * 60
+        ts_now = time.time() if now is None else now
+        gap = self.stream.seconds_since_last_frame()
+
+        if gap >= offline_limit_sec:
+            should_alert = (not self._stream_offline_alerted) or (
+                reminder_interval_sec > 0
+                and (ts_now - self._last_stream_offline_alert_ts) >= reminder_interval_sec
+            )
+            if should_alert:
+                self._stream_offline_alerted = True
+                self._last_stream_offline_alert_ts = ts_now
+                mins = max(1, int(gap // 60))
+                is_limit = bool(getattr(self.stream, "is_stream_limit_reached", lambda: False)())
+                err_code, err_msg, _ = getattr(
+                    self.stream, "get_last_error", lambda: (None, None, 0.0)
+                )()
+
+                if is_limit:
+                    title = "Qubo Stream Limit Reached"
+                    message = (
+                        f"Camera stream has been unavailable for {mins} min "
+                        "(ERR_STM_003: device stream limit reached). "
+                        "Please clear the Qubo app from background if you are not actively using it "
+                        "(or reboot the camera if the session is stuck). Auto-reconnecting..."
+                    )
+                    tags = "warning,iphone"
+                    alert_type = "stream_limit"
+                else:
+                    title = "Qubo Camera Stream Unavailable"
+                    message = (
+                        f"Camera stream has been unavailable for {mins} min. "
+                        "If the Qubo app is not being used, please clear it from background "
+                        "(or check camera Wi-Fi/power). Auto-reconnecting..."
+                    )
+                    tags = "electric_plug"
+                    alert_type = "stream_offline"
+
+                await self._send_and_log(
+                    alert_type=alert_type,
+                    priority="default",
+                    title=title,
+                    message=message,
+                    tags=tags,
+                    meta={"gap_sec": round(gap, 1), "error_code": err_code, "error": err_msg},
+                    channels=("ntfy",),
+                )
+        elif gap < 15 and self._stream_offline_alerted:
+            self._stream_offline_alerted = False
+            self._last_stream_offline_alert_ts = 0.0
+            print("[INFO] Qubo camera stream recovered.")
+
+        return gap
+
     async def _video_and_vitals_loop(self) -> None:
         tube_cfg = self.cfg.get("tube_guard", {})
         vitals_cfg = self.cfg.get("vitals", {})
-        cam_cfg = self.cfg.get("camera", {})
 
         pose_interval = 1.0 / max(0.5, float(tube_cfg.get("pose_fps", 2.0)))
         vitals_interval = int(vitals_cfg.get("poll_interval_sec", 600))
-        offline_limit_sec = int(cam_cfg.get("stream_offline_alert_min", 5)) * 60
+        max_frame_age_sec = float(vitals_cfg.get("max_frame_age_sec", 30.0))
         last_seen_frame_ts = 0.0
 
         while not self._stop_event.is_set():
             now = time.time()
 
-            # 1. Stream health watchdog
-            gap = self.stream.seconds_since_last_frame()
-            if gap >= offline_limit_sec and not self._stream_offline_alerted:
-                self._stream_offline_alerted = True
-                await self._send_and_log(
-                    alert_type="stream_offline",
-                    priority="default",
-                    title="Qubo Camera Stream Offline",
-                    message=(
-                        f"No video frames received for {int(gap // 60)} minutes "
-                        "(may be Wi-Fi/power cut or someone opened the Qubo app). Auto-reconnecting..."
-                    ),
-                    tags="electric_plug",
-                )
-            elif gap < 15 and self._stream_offline_alerted:
-                self._stream_offline_alerted = False
-                print("[INFO] Qubo camera stream recovered.")
+            # 1. Stream health watchdog (ntfy alert on prolonged outage or ERR_STM_003 stream limit)
+            gap = await self._check_stream_health(now=now)
 
             latest = self.stream.get_latest_frame()
             if latest is not None:
@@ -390,9 +444,12 @@ class ICUBackupAgent:
                             )
 
                 # 3. Scheduled Vitals Check (every 10 min by default to stay inside Gemini free tier)
-                if (now - self._last_vitals_poll_ts) >= vitals_interval:
+                # Skip when the latest frame is stale so offline stalls never waste Gemini quota.
+                if (now - self._last_vitals_poll_ts) >= vitals_interval and (
+                    max_frame_age_sec <= 0 or (now - frame_ts) <= max_frame_age_sec
+                ):
                     self._last_vitals_poll_ts = now
-                    await self._run_vitals_check(reason="scheduled")
+                    await self._run_vitals_check(reason="scheduled", now=now)
 
             # 4. Periodic 30-second health heartbeat so you can see live stream/audio/pose status
             if (now - self._last_heartbeat_ts) >= 30.0:
@@ -402,9 +459,15 @@ class ICUBackupAgent:
                     if self.vision
                     else "disabled"
                 )
-                stream_state = (
-                    f"OK (age={gap:.1f}s)" if latest is not None and gap < 10 else f"waiting ({gap:.0f}s)"
-                )
+                err_code, _, _ = getattr(
+                    self.stream, "get_last_error", lambda: (None, None, 0.0)
+                )()
+                if latest is not None and gap < 10:
+                    stream_state = f"OK (age={gap:.1f}s)"
+                elif err_code:
+                    stream_state = f"waiting ({gap:.0f}s; {err_code})"
+                else:
+                    stream_state = f"waiting ({gap:.0f}s)"
                 print(
                     f"[STATUS] stream={stream_state} | audio=[{self._last_audio_summary}] "
                     f"| pose=[{self._last_pose_summary}] | gemini={quota_str}",
