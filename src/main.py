@@ -1,0 +1,497 @@
+"""Main 24/7 Home ICU Backup Monitor orchestrator.
+
+Usage:
+    .venv/bin/python -m src.main                     # Start 24/7 backup monitoring
+    .venv/bin/python -m src.main --dry-run           # Log detections without sending alerts
+    .venv/bin/python -m src.main --test-alert        # Send a test notification to ntfy/WhatsApp/Mac
+    .venv/bin/python -m src.main --ask "Is the patient resting comfortably?"
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import yaml
+from dotenv import load_dotenv
+
+from src.audio_monitor import AudioEvent, AudioMonitor
+from src.gemini_vision import (
+    GeminiVisionAnalyzer,
+    bgr_to_jpeg_bytes,
+    evaluate_vitals_breaches,
+)
+from src.notifier import AlertNotifier
+from src.session import SessionNotFoundError, build_authenticated_client
+from src.storage import MonitorStore
+from src.stream_manager import QuboStreamManager
+from src.tube_guard import TubeGuard
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.yaml"
+
+
+def load_config(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
+    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+
+class ICUBackupAgent:
+    """Coordinates continuous Qubo stream, local Pose/Audio detectors, Gemini verification, and alerts."""
+
+    def __init__(self, cfg: dict[str, Any], *, dry_run: bool = False) -> None:
+        self.cfg = cfg
+        self.dry_run = dry_run
+        self.store = MonitorStore()
+
+        notif_cfg = cfg.get("notifications", {})
+        self.notifier = AlertNotifier(
+            ntfy_enabled=bool(notif_cfg.get("ntfy_enabled", True)),
+            whatsapp_enabled=bool(notif_cfg.get("whatsapp_enabled", True)),
+            macos_desktop_enabled=bool(notif_cfg.get("macos_desktop_enabled", True)),
+            dry_run=dry_run,
+        )
+
+        vision_cfg = cfg.get("vision", {})
+        self.vision: GeminiVisionAnalyzer | None = None
+        try:
+            self.vision = GeminiVisionAnalyzer(
+                model=str(vision_cfg.get("model", "gemini-3.5-flash-lite")),
+                daily_budget=int(vision_cfg.get("daily_request_budget", 220)),
+            )
+        except ValueError as exc:
+            print(f"[WARN] {exc}")
+            print("[WARN] Running in LOCAL-ONLY mode (Audio cough/alarm + Pose tracking active; Gemini disabled).")
+
+        tube_cfg = cfg.get("tube_guard", {})
+        self.tube_guard: TubeGuard | None = None
+        if tube_cfg.get("enabled", True):
+            self.tube_guard = TubeGuard(
+                hand_to_face_ratio=float(tube_cfg.get("hand_to_face_ratio", 1.15)),
+                dwell_seconds=float(tube_cfg.get("dwell_seconds", 2.5)),
+                alert_cooldown_sec=int(tube_cfg.get("alert_cooldown_sec", 120)),
+            )
+
+        audio_cfg = cfg.get("audio", {})
+        self.audio_monitor: AudioMonitor | None = None
+        if audio_cfg.get("enabled", True):
+            self.audio_monitor = AudioMonitor(
+                sample_rate=int(audio_cfg.get("sample_rate", 16000)),
+                cough_score_threshold=float(audio_cfg.get("cough_score_threshold", 0.22)),
+                cough_window_sec=int(audio_cfg.get("cough_window_sec", 120)),
+                cough_min_hits=int(audio_cfg.get("cough_min_hits", 8)),
+                cough_alert_cooldown_sec=int(audio_cfg.get("cough_alert_cooldown_sec", 180)),
+                alarm_score_threshold=float(audio_cfg.get("alarm_score_threshold", 0.25)),
+                alarm_min_consecutive_sec=int(audio_cfg.get("alarm_min_consecutive_sec", 3)),
+                alarm_alert_cooldown_sec=int(audio_cfg.get("alarm_alert_cooldown_sec", 180)),
+            )
+
+        self._audio_event_queue: asyncio.Queue[AudioEvent] = asyncio.Queue()
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+        cam_cfg = cfg.get("camera", {})
+        device_id = (os.getenv("QUBO_DEVICE_ID") or str(cam_cfg.get("device_id") or "")).strip()
+        if not device_id:
+            raise ValueError(
+                "Camera device_id is missing. Set QUBO_DEVICE_ID in `.env` or `camera.device_id` in config.yaml "
+                "(run `python scripts/test_stream.py --list-only` to discover your camera UUID)."
+            )
+
+        self.stream = QuboStreamManager(
+            device_id=device_id,
+            quality=str(cam_cfg.get("quality", "high")),
+            video_fps=float(tube_cfg.get("pose_fps", 2.0)),
+            audio_sample_rate=int(audio_cfg.get("sample_rate", 16000)),
+            reconnect_delay_sec=int(cam_cfg.get("reconnect_delay_sec", 5)),
+            on_audio_chunk=self._handle_audio_chunk,
+        )
+
+        # Vitals debounce & live status heartbeat state
+        self._vitals_breach_streak = 0
+        self._last_vitals_alert_ts = 0.0
+        self._last_vitals_poll_ts = 0.0
+        self._last_heartbeat_ts = 0.0
+        self._last_audio_summary = "waiting..."
+        self._last_pose_summary = "waiting..."
+        self._stream_offline_alerted = False
+        self._stop_event = asyncio.Event()
+
+    def _handle_audio_chunk(self, pcm_float32) -> None:
+        if self.audio_monitor is None or self._loop is None:
+            return
+        events, scores = self.audio_monitor.process_chunk(pcm_float32)
+        if scores:
+            top2 = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)[:2]
+            self._last_audio_summary = ", ".join(f"{k}={v:.2f}" for k, v in top2)
+        for ev in events:
+            self._loop.call_soon_threadsafe(self._audio_event_queue.put_nowait, ev)
+
+    async def _send_and_log(
+        self,
+        *,
+        alert_type: str,
+        priority: str,
+        title: str,
+        message: str,
+        tags: str,
+        frame_bgr=None,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        jpeg = bgr_to_jpeg_bytes(frame_bgr) if frame_bgr is not None else None
+        self.store.log_alert(
+            alert_type=alert_type,
+            priority=priority,
+            title=title,
+            message=message,
+            meta=meta,
+        )
+        print(f"[ALERT][{priority.upper()}] {title} — {message}")
+        await self.notifier.send(
+            title=title,
+            message=message,
+            priority=priority,
+            tags=tags,
+            image_jpeg=jpeg,
+        )
+
+    async def _run_vitals_check(self, *, reason: str = "scheduled") -> None:
+        vitals_cfg = self.cfg.get("vitals", {})
+        if not vitals_cfg.get("enabled", True) or self.vision is None:
+            return
+
+        latest = self.stream.get_latest_frame()
+        if latest is None:
+            return
+        _ts, frame = latest
+
+        try:
+            reading = await asyncio.to_thread(self.vision.read_vitals, frame)
+        except Exception as exc:
+            print(f"[WARN] Gemini vitals read failed ({reason}): {exc}")
+            return
+
+        if reading is None:
+            return
+
+        self.store.log_vitals(
+            readable=reading.readable,
+            hr=reading.hr,
+            spo2=reading.spo2,
+            bp_sys=reading.bp_sys,
+            bp_dia=reading.bp_dia,
+            notes=reading.notes,
+        )
+        print(
+            f"[VITALS][{reason}] visible={reading.monitor_visible} readable={reading.readable} "
+            f"HR={reading.hr} SpO2={reading.spo2} BP={reading.bp_sys}/{reading.bp_dia} "
+            f"(quota {self.vision.quota.used_today}/{self.vision.quota.daily_budget}) {reading.notes}"
+        )
+
+        breaches = evaluate_vitals_breaches(reading, vitals_cfg.get("thresholds", {}))
+        if breaches:
+            self._vitals_breach_streak += 1
+            needed = int(vitals_cfg.get("consecutive_breaches_to_alert", 2))
+            cooldown = int(vitals_cfg.get("alert_cooldown_sec", 300))
+            now = time.time()
+            # On an immediate alarm-triggered read, alert right away; otherwise wait for consecutive breaches.
+            if (reason == "monitor_alarm" or self._vitals_breach_streak >= needed) and (
+                now - self._last_vitals_alert_ts >= cooldown
+            ):
+                self._last_vitals_alert_ts = now
+                await self._send_and_log(
+                    alert_type="vitals",
+                    priority="urgent",
+                    title="Abnormal Vitals Detected",
+                    message="; ".join(breaches) + (f" | {reading.notes}" if reading.notes else ""),
+                    tags="rotating_light,heart",
+                    frame_bgr=frame,
+                    meta=reading.model_dump(),
+                )
+        else:
+            self._vitals_breach_streak = 0
+
+    async def _audio_event_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                ev = await asyncio.wait_for(self._audio_event_queue.get(), timeout=1.0)
+            except asyncio.TimeoutError:
+                continue
+
+            latest = self.stream.get_latest_frame()
+            frame = latest[1] if latest else None
+
+            summary = ev.summary
+            if ev.needs_vlm_verification and self.vision is not None and self.audio_monitor is not None:
+                pcm = self.audio_monitor.get_recent_pcm()
+                try:
+                    verdict = await asyncio.to_thread(
+                        self.vision.verify_audio_clip, pcm, self.audio_monitor.sample_rate
+                    )
+                except Exception as exc:
+                    print(f"[WARN] Gemini audio verification failed: {exc}")
+                    verdict = None
+
+                if verdict is not None:
+                    if ev.kind == "cough" and not verdict.is_prolonged_coughing:
+                        print(f"[INFO] Gemini cleared cough audio trigger: {verdict.summary}")
+                        continue
+                    if ev.kind == "monitor_alarm" and not verdict.is_monitor_alarm:
+                        print(f"[INFO] Gemini cleared alarm audio trigger: {verdict.summary}")
+                        continue
+                    summary = f"{verdict.summary} (confidence: {verdict.confidence})"
+
+            if ev.kind == "cough":
+                await self._send_and_log(
+                    alert_type="cough",
+                    priority="high",
+                    title="Prolonged Coughing Detected",
+                    message=summary,
+                    tags="warning,loud_sound",
+                    frame_bgr=frame,
+                    meta={"score": ev.score, "label": ev.matched_label},
+                )
+            elif ev.kind == "monitor_alarm":
+                await self._send_and_log(
+                    alert_type="monitor_alarm",
+                    priority="urgent",
+                    title="Patient Monitor Alarm Beep Heard",
+                    message=summary,
+                    tags="rotating_light,bell",
+                    frame_bgr=frame,
+                    meta={"score": ev.score, "label": ev.matched_label},
+                )
+                # Trigger an immediate Gemini vitals check alongside the alarm beep!
+                await self._run_vitals_check(reason="monitor_alarm")
+
+    async def _video_and_vitals_loop(self) -> None:
+        tube_cfg = self.cfg.get("tube_guard", {})
+        vitals_cfg = self.cfg.get("vitals", {})
+        cam_cfg = self.cfg.get("camera", {})
+
+        pose_interval = 1.0 / max(0.5, float(tube_cfg.get("pose_fps", 2.0)))
+        vitals_interval = int(vitals_cfg.get("poll_interval_sec", 600))
+        offline_limit_sec = int(cam_cfg.get("stream_offline_alert_min", 5)) * 60
+        last_seen_frame_ts = 0.0
+
+        while not self._stop_event.is_set():
+            now = time.time()
+
+            # 1. Stream health watchdog
+            gap = self.stream.seconds_since_last_frame()
+            if gap >= offline_limit_sec and not self._stream_offline_alerted:
+                self._stream_offline_alerted = True
+                await self._send_and_log(
+                    alert_type="stream_offline",
+                    priority="default",
+                    title="Qubo Camera Stream Offline",
+                    message=(
+                        f"No video frames received for {int(gap // 60)} minutes "
+                        "(may be Wi-Fi/power cut or someone opened the Qubo app). Auto-reconnecting..."
+                    ),
+                    tags="electric_plug",
+                )
+            elif gap < 15 and self._stream_offline_alerted:
+                self._stream_offline_alerted = False
+                print("[INFO] Qubo camera stream recovered.")
+
+            latest = self.stream.get_latest_frame()
+            if latest is not None:
+                frame_ts, frame = latest
+                # 2. Local pan/tilt-proof Hand-to-Tube Pose Tracking
+                if self.tube_guard is not None and frame_ts > last_seen_frame_ts:
+                    last_seen_frame_ts = frame_ts
+                    assessment = await asyncio.to_thread(self.tube_guard.process_frame, frame)
+                    self._last_pose_summary = assessment.debug_note
+                    if assessment.should_verify_with_vlm:
+                        print(
+                            f"[INFO] Local trigger ({assessment.trigger_reason or assessment.debug_note}); "
+                            "verifying 3-frame burst with Gemini..."
+                        )
+                        burst = self.stream.get_recent_frames(
+                            count=int(tube_cfg.get("verify_frames", 3))
+                        )
+                        if self.vision is not None:
+                            try:
+                                verdict = await asyncio.to_thread(
+                                    self.vision.verify_tube_pull, burst
+                                )
+                            except Exception as exc:
+                                print(f"[WARN] Gemini tube verification failed: {exc}")
+                                verdict = None
+
+                            if verdict and verdict.is_pulling_tube and not verdict.caregiver_assisting:
+                                await self._send_and_log(
+                                    alert_type="tube_pull",
+                                    priority="urgent",
+                                    title="Hand Near Tubes / Face Detected",
+                                    message=f"{verdict.summary} (confidence: {verdict.confidence})",
+                                    tags="rotating_light,raised_hand",
+                                    frame_bgr=frame,
+                                    meta=verdict.model_dump(),
+                                )
+                            elif verdict:
+                                print(
+                                    f"[INFO] Gemini cleared pose trigger: pulling={verdict.is_pulling_tube}, "
+                                    f"caregiver={verdict.caregiver_assisting} — {verdict.summary}"
+                                )
+                        else:
+                            # Local-only fallback if Gemini key isn't set
+                            await self._send_and_log(
+                                alert_type="tube_pull_local",
+                                priority="high",
+                                title="Hand Near Face Detected (Local Pose)",
+                                message=f"Hand stayed near face ({assessment.debug_note}).",
+                                tags="raised_hand",
+                                frame_bgr=frame,
+                            )
+
+                # 3. Scheduled Vitals Check (every 10 min by default to stay inside Gemini free tier)
+                if (now - self._last_vitals_poll_ts) >= vitals_interval:
+                    self._last_vitals_poll_ts = now
+                    await self._run_vitals_check(reason="scheduled")
+
+            # 4. Periodic 30-second health heartbeat so you can see live stream/audio/pose status
+            if (now - self._last_heartbeat_ts) >= 30.0:
+                self._last_heartbeat_ts = now
+                quota_str = (
+                    f"{self.vision.quota.used_today}/{self.vision.quota.daily_budget}"
+                    if self.vision
+                    else "disabled"
+                )
+                stream_state = (
+                    f"OK (age={gap:.1f}s)" if latest is not None and gap < 10 else f"waiting ({gap:.0f}s)"
+                )
+                print(
+                    f"[STATUS] stream={stream_state} | audio=[{self._last_audio_summary}] "
+                    f"| pose=[{self._last_pose_summary}] | gemini={quota_str}",
+                    flush=True,
+                )
+
+            await asyncio.sleep(pose_interval)
+
+    async def run(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        print("[INFO] Starting Qubo Home ICU Backup Monitor...")
+        print("[INFO] Reminder: This is a secondary backup tool only. Press Ctrl+C to stop.")
+        self.stream.start()
+        try:
+            await asyncio.gather(
+                self._audio_event_loop(),
+                self._video_and_vitals_loop(),
+            )
+        finally:
+            self.stream.stop()
+            if self.tube_guard:
+                self.tube_guard.close()
+            if self.audio_monitor:
+                self.audio_monitor.close()
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+
+
+async def run_test_alert(cfg: dict[str, Any]) -> int:
+    notif_cfg = cfg.get("notifications", {})
+    notifier = AlertNotifier(
+        ntfy_enabled=bool(notif_cfg.get("ntfy_enabled", True)),
+        whatsapp_enabled=bool(notif_cfg.get("whatsapp_enabled", True)),
+        macos_desktop_enabled=bool(notif_cfg.get("macos_desktop_enabled", True)),
+    )
+    sample_frame_path = PROJECT_ROOT / "captures" / "test_frame.jpg"
+    jpeg = sample_frame_path.read_bytes() if sample_frame_path.exists() else None
+    results = await notifier.send(
+        title="Qubo ICU Monitor — Test Alert",
+        message="Test notification from your Home ICU Backup Monitor. Alerts are connected!",
+        priority="high",
+        tags="white_check_mark",
+        image_jpeg=jpeg,
+    )
+    print(f"[INFO] Test alert delivery results: {results}")
+    return 0
+
+
+async def run_ask_once(cfg: dict[str, Any], question: str) -> int:
+    import cv2
+
+    vision = GeminiVisionAnalyzer(
+        model=str((cfg.get("vision") or {}).get("model", "gemini-3.5-flash-lite")),
+    )
+    # Grab a fresh frame using the existing Phase 1 test_stream capture helper
+    from scripts.test_stream import capture_from_rtsps
+
+    cam_cfg = cfg.get("camera", {})
+    device_id = (os.getenv("QUBO_DEVICE_ID") or str(cam_cfg.get("device_id") or "")).strip()
+    if not device_id:
+        print("[ERROR] Camera device_id is missing. Set QUBO_DEVICE_ID in `.env` or `camera.device_id` in config.yaml.")
+        return 1
+    try:
+        client = build_authenticated_client()
+    except SessionNotFoundError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+
+    frame_path = PROJECT_ROOT / "captures" / "ask_frame.jpg"
+    clip_path = PROJECT_ROOT / "captures" / "ask_clip.mp4"
+    async with client:
+        devices = await client.get_all_devices()
+        target = next((d for d in devices if d.device_id == device_id), None)
+        if target is None:
+            print(f"[ERROR] Camera {device_id} not found.")
+            return 1
+        stream_url = await target.start_stream(quality=str(cam_cfg.get("quality", "high")))
+        try:
+            capture_from_rtsps(str(stream_url), clip_path, frame_path, duration_sec=4, timeout_sec=25)
+        finally:
+            try:
+                await target.stop_stream(quality=str(cam_cfg.get("quality", "high")))
+            except Exception:
+                pass
+
+    frame = cv2.imread(str(frame_path))
+    answer = vision.ask_about_frame(frame, question)
+    print(f"\n[AI Answer]\n{answer}\n")
+    return 0
+
+
+def main() -> None:
+    load_dotenv(PROJECT_ROOT / ".env")
+    parser = argparse.ArgumentParser(description="Qubo Smart Cam 360 — Home ICU Backup Monitor")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    parser.add_argument("--dry-run", action="store_true", help="Log alerts locally without sending")
+    parser.add_argument("--test-alert", action="store_true", help="Send a test alert to configured channels")
+    parser.add_argument("--ask", type=str, default=None, help="Capture a fresh snapshot and ask Gemini a question")
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+
+    if args.test_alert:
+        sys.exit(asyncio.run(run_test_alert(cfg)))
+
+    if args.ask:
+        sys.exit(asyncio.run(run_ask_once(cfg, args.ask)))
+
+    agent = ICUBackupAgent(cfg, dry_run=args.dry_run)
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, agent.request_stop)
+        except NotImplementedError:
+            pass
+
+    try:
+        loop.run_until_complete(agent.run())
+    except KeyboardInterrupt:
+        agent.request_stop()
+    finally:
+        loop.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,65 @@
+# Qubo Smart Cam 360 — Home ICU Backup Monitor Configuration
+#
+# IMPORTANT: Secondary backup awareness tool ONLY.
+# Never rely on it as a primary medical alarm.
+
+camera:
+  # Set QUBO_DEVICE_ID in `.env` (recommended) or paste your Qubo camera UUID below.
+  # Discover your camera UUID with: .venv/bin/python scripts/test_stream.py --list-only
+  device_id: ""
+  quality: "high"
+  reconnect_delay_sec: 5
+  stream_offline_alert_min: 5        # Alert if stream stays offline > N minutes
+
+# Vitals Monitoring (Pan/Tilt-Proof: Gemini dynamically locates the monitor screen)
+# Default 600s (10 min) = ~144 requests/day, comfortably within Gemini's free tier.
+# Also triggered IMMEDIATELY whenever the local audio monitor hears a monitor alarm beep!
+vitals:
+  enabled: true
+  poll_interval_sec: 600
+  consecutive_breaches_to_alert: 2   # Require N consecutive abnormal reads to filter misreads
+  alert_cooldown_sec: 300
+  thresholds:
+    hr_min: 55
+    hr_max: 115
+    spo2_min: 92
+    bp_sys_min: 90
+    bp_sys_max: 160
+    bp_dia_min: 55
+    bp_dia_max: 100
+
+# Hand-to-Tube Detection (Pan/Tilt-Proof: body-relative pose tracking, no fixed boxes!)
+tube_guard:
+  enabled: true
+  pose_fps: 2.0
+  # Trigger when patient's wrist stays within (ratio * shoulder_width) of their face/neck
+  hand_to_face_ratio: 1.15
+  dwell_seconds: 2.5                 # Must persist >= 2.5s before asking Gemini to confirm
+  verify_frames: 3                   # 3-frame burst sent to Gemini to distinguish patient vs caregiver
+  alert_cooldown_sec: 120
+  max_daily_verifications: 60        # Protects free-tier Gemini quota
+
+# Audio Monitoring (Local YAMNet @ 16kHz — 0 API calls/day, unaffected by camera rotation)
+audio:
+  enabled: true
+  sample_rate: 16000
+  # Coughing detection
+  cough_score_threshold: 0.22
+  cough_window_sec: 120              # Rolling 2-minute window
+  cough_min_hits: 8                  # Alert if >= 8 seconds of coughing within 2 minutes
+  cough_alert_cooldown_sec: 180
+  # Patient monitor audible alarm beep detection
+  alarm_score_threshold: 0.25
+  alarm_min_consecutive_sec: 3       # Alert if alarm beeps persist >= 3 consecutive seconds
+  alarm_alert_cooldown_sec: 180
+
+# Vision AI (Free Gemini API — set GEMINI_API_KEY in .env)
+vision:
+  model: "gemini-3.5-flash-lite"
+  daily_request_budget: 220          # Hard safety ceiling for free tier
+
+# Family Alerts (configure secrets in .env)
+notifications:
+  ntfy_enabled: true                 # Free iOS/Android app notifications WITH snapshot photos!
+  whatsapp_enabled: true             # Free WhatsApp text alerts via CallMeBot (no new app needed)
+  macos_desktop_enabled: true        # Local banner + sound on your Mac

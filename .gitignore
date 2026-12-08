@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.DS_Store
+captures/
+models/
+data/
+*.db
+*.log
+.env
+.env.*
+!.env.example
+.qubopy_session.json
+screenwriter_temp_*.jpg

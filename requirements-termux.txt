@@ -1,0 +1,7 @@
+# Pure-Python packages for Android Termux (install numpy, pillow, opencv, ffmpeg via `pkg install` first!)
+qubopy>=0.3.6
+google-genai>=1.0.0
+httpx>=0.27.0
+pyyaml>=6.0
+python-dotenv>=1.0.0
+pydantic>=2.0.0

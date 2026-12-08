@@ -1,0 +1,295 @@
+"""Unit and smoke tests for Qubo Home ICU Backup Monitor (Phase 1 & Phase 2)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+import yaml
+
+from scripts.test_stream import parse_ffprobe_summary
+from src.audio_monitor import AudioMonitor
+from src.gemini_vision import DailyQuotaTracker, VitalsReading, evaluate_vitals_breaches
+from src.notifier import AlertNotifier, parse_whatsapp_recipients
+from src.session import SessionNotFoundError, load_session_dict
+from src.storage import MonitorStore
+from src.tube_guard import (
+    LEFT_HIP,
+    LEFT_INDEX,
+    LEFT_SHOULDER,
+    LEFT_WRIST,
+    MOUTH_LEFT,
+    MOUTH_RIGHT,
+    NOSE,
+    RIGHT_HIP,
+    RIGHT_INDEX,
+    RIGHT_SHOULDER,
+    RIGHT_WRIST,
+    evaluate_landmarks,
+)
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+@dataclass
+class FakeLandmark:
+    x: float
+    y: float
+    visibility: float = 0.95
+
+
+def _make_pose(overrides: dict[int, tuple[float, float]]) -> list[FakeLandmark]:
+    pts = [FakeLandmark(0.5, 0.5, 0.1) for _ in range(33)]
+    for idx, (x, y) in overrides.items():
+        pts[idx] = FakeLandmark(x, y, 0.95)
+    return pts
+
+
+def test_config_yaml_loads_expected_sections() -> None:
+    cfg = yaml.safe_load((PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"))
+    assert "device_id" in cfg["camera"]
+    assert cfg["vitals"]["thresholds"]["spo2_min"] == 92
+    assert cfg["tube_guard"]["hand_to_face_ratio"] == 1.15
+    assert cfg["notifications"]["ntfy_enabled"] is True
+    assert cfg["notifications"]["whatsapp_enabled"] is True
+
+
+def test_load_session_missing_and_valid(tmp_path: Path) -> None:
+    with pytest.raises(SessionNotFoundError, match="No Qubo session found"):
+        load_session_dict(tmp_path / "missing.json")
+
+    session_file = tmp_path / "session.json"
+    session_file.write_text(
+        json.dumps({"accessToken": "tok123", "refreshToken": "ref456", "uuid": "u-1"}),
+        encoding="utf-8",
+    )
+    loaded = load_session_dict(session_file)
+    assert loaded["accessToken"] == "tok123"
+
+
+def test_parse_ffprobe_summary_video_and_audio() -> None:
+    sample = {
+        "streams": [
+            {"codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 1080, "avg_frame_rate": "15/1"},
+            {"codec_type": "audio", "codec_name": "aac", "sample_rate": "16000", "channels": 1},
+        ],
+        "format": {"duration": "10.04"},
+    }
+    summary = parse_ffprobe_summary(sample)
+    assert summary["video"]["width"] == 1920
+    assert summary["audio"]["sample_rate"] == "16000"
+
+
+def test_evaluate_vitals_breaches_and_unreadable() -> None:
+    thresholds = {
+        "hr_min": 55,
+        "hr_max": 115,
+        "spo2_min": 92,
+        "bp_sys_min": 90,
+        "bp_sys_max": 160,
+        "bp_dia_min": 55,
+        "bp_dia_max": 100,
+    }
+    # Unreadable night-glare frame must NEVER alert
+    glare = VitalsReading(monitor_visible=True, readable=False, hr=40, spo2=80, notes="IR glare")
+    assert evaluate_vitals_breaches(glare, thresholds) == []
+
+    normal = VitalsReading(monitor_visible=True, readable=True, hr=78, spo2=97, bp_sys=125, bp_dia=78)
+    assert evaluate_vitals_breaches(normal, thresholds) == []
+
+    abnormal = VitalsReading(monitor_visible=True, readable=True, hr=128, spo2=89, bp_sys=172, bp_dia=85)
+    breaches = evaluate_vitals_breaches(abnormal, thresholds)
+    assert len(breaches) == 3
+    assert any("Low SpO2" in b for b in breaches)
+    assert any("High HR" in b for b in breaches)
+    assert any("High BP Sys" in b for b in breaches)
+
+
+def test_daily_quota_tracker() -> None:
+    q = DailyQuotaTracker(daily_budget=2)
+    assert q.can_spend() is True
+    q.record()
+    q.record()
+    assert q.used_today == 2
+    assert q.can_spend() is False
+
+
+def test_tube_guard_distinguishes_standing_caregiver_and_reclining_patient() -> None:
+    # Upright standing caregiver on right (vertical torso) with hands near their own face (e.g. holding phone)
+    caregiver = _make_pose(
+        {
+            NOSE: (0.72, 0.30),
+            MOUTH_LEFT: (0.71, 0.32),
+            MOUTH_RIGHT: (0.73, 0.32),
+            LEFT_SHOULDER: (0.68, 0.38),
+            RIGHT_SHOULDER: (0.76, 0.38),
+            LEFT_HIP: (0.69, 0.62),
+            RIGHT_HIP: (0.75, 0.62),
+            LEFT_WRIST: (0.71, 0.31),
+            RIGHT_WRIST: (0.74, 0.45),
+            LEFT_INDEX: (0.71, 0.30),
+            RIGHT_INDEX: (0.74, 0.46),
+        }
+    )
+
+    # Reclining patient on left (angled/horizontal torso) — hand resting far away
+    patient_resting = _make_pose(
+        {
+            NOSE: (0.26, 0.32),
+            MOUTH_LEFT: (0.25, 0.34),
+            MOUTH_RIGHT: (0.27, 0.34),
+            LEFT_SHOULDER: (0.32, 0.37),
+            RIGHT_SHOULDER: (0.22, 0.39),
+            LEFT_HIP: (0.44, 0.48),
+            RIGHT_HIP: (0.36, 0.50),
+            LEFT_WRIST: (0.46, 0.38),
+            RIGHT_WRIST: (0.14, 0.46),
+            LEFT_INDEX: (0.48, 0.38),
+            RIGHT_INDEX: (0.12, 0.47),
+        }
+    )
+
+    found, near, ratio, caregiver_boxes, _ = evaluate_landmarks([caregiver, patient_resting])
+    assert found is True
+    assert len(caregiver_boxes) == 1
+    assert near is False
+    assert ratio is not None and ratio > 1.15
+
+    # Now patient lifts left hand right next to her nose/tubes!
+    patient_reaching = _make_pose(
+        {
+            NOSE: (0.26, 0.32),
+            MOUTH_LEFT: (0.25, 0.34),
+            MOUTH_RIGHT: (0.27, 0.34),
+            LEFT_SHOULDER: (0.32, 0.37),
+            RIGHT_SHOULDER: (0.22, 0.39),
+            LEFT_HIP: (0.44, 0.48),
+            RIGHT_HIP: (0.36, 0.50),
+            LEFT_WRIST: (0.28, 0.34),
+            RIGHT_WRIST: (0.14, 0.46),
+            LEFT_INDEX: (0.27, 0.33),
+            RIGHT_INDEX: (0.12, 0.47),
+        }
+    )
+    found2, near2, ratio2, caregiver_boxes2, _ = evaluate_landmarks([caregiver, patient_reaching])
+    assert found2 is True
+    assert len(caregiver_boxes2) == 1
+    assert near2 is True
+    assert ratio2 is not None and ratio2 < 0.5
+
+
+def test_masked_motion_ignores_pan_and_caregiver_but_catches_patient_arm() -> None:
+    import numpy as np
+    from src.tube_guard import compute_masked_motion
+
+    base = np.full((270, 480), 80, dtype=np.uint8)
+
+    # 1. Global camera pan / light switch (>25% changed) -> flagged as panned
+    panned_frame = np.full((270, 480), 180, dtype=np.uint8)
+    ratio, panned = compute_masked_motion(base, panned_frame, [])
+    assert panned is True and ratio > 0.9
+
+    # 2. Movement strictly inside caregiver bbox on right -> masked out to 0
+    caregiver_moved = base.copy()
+    caregiver_moved[60:200, 320:420] = 200
+    ratio2, panned2 = compute_masked_motion(base, caregiver_moved, [(0.62, 0.15, 0.92, 0.85)])
+    assert panned2 is False and ratio2 == 0.0
+
+    # 3. Localized arm movement on bed (left side) outside caregiver bbox -> detected!
+    arm_moved = base.copy()
+    arm_moved[80:130, 100:155] = 200
+    ratio3, panned3 = compute_masked_motion(base, arm_moved, [(0.62, 0.15, 0.92, 0.85)])
+    assert panned3 is False and 0.005 < ratio3 < 0.05
+
+
+def test_audio_monitor_rolling_cough_and_alarm_streak() -> None:
+    # Exercise AudioMonitor.evaluate_scores without needing the TFLite binary loaded.
+    mon = AudioMonitor.__new__(AudioMonitor)
+    mon.cough_score_threshold = 0.22
+    mon.cough_window_sec = 60
+    mon.cough_min_hits = 3
+    mon.cough_alert_cooldown_sec = 180
+    mon.alarm_score_threshold = 0.25
+    mon.alarm_min_consecutive_sec = 2
+    mon.alarm_alert_cooldown_sec = 180
+    from collections import deque
+
+    mon._cough_hits = deque()
+    mon._last_cough_alert = 0.0
+    mon._alarm_streak = 0
+    mon._last_alarm_alert = 0.0
+
+    assert mon.evaluate_scores({"Cough": 0.45}, now=1000.0) == []
+    assert mon.evaluate_scores({"Cough": 0.30}, now=1005.0) == []
+    events = mon.evaluate_scores({"Throat clearing": 0.35}, now=1010.0)
+    assert len(events) == 1 and events[0].kind == "cough"
+    # Cooldown prevents immediate re-alert
+    assert mon.evaluate_scores({"Cough": 0.80}, now=1012.0) == []
+
+    # Monitor alarm requires 2 consecutive seconds
+    assert mon.evaluate_scores({"Beep, bleep": 0.50}, now=2000.0) == []
+    alarm_events = mon.evaluate_scores({"Alarm": 0.60}, now=2001.0)
+    assert len(alarm_events) == 1 and alarm_events[0].kind == "monitor_alarm"
+
+
+def test_whatsapp_parsing_and_dry_run_notifier(tmp_path: Path) -> None:
+    recs = parse_whatsapp_recipients("+919876543210:abc123, +15551234567:xyz789 , invalid")
+    assert len(recs) == 2
+    assert recs[0].phone == "+919876543210"
+    assert recs[1].apikey == "xyz789"
+
+    notifier = AlertNotifier(dry_run=True)
+    res = asyncio.run(notifier.send(title="Test", message="Hello", priority="high"))
+    assert res == {"dry_run": "ok"}
+
+    store = MonitorStore(db_path=tmp_path / "test.db")
+    store.log_vitals(readable=True, hr=75, spo2=98, bp_sys=122, bp_dia=76)
+    rows = store.recent_vitals(limit=5)
+    assert len(rows) == 1 and rows[0]["hr"] == 75
+
+
+def test_numpy_termux_audio_detector_beep_and_silence() -> None:
+    import numpy as np
+    from src.audio_monitor import AudioMonitor, analyze_chunk_numpy
+
+    sr = 16000
+    t = np.linspace(0, 1.0, sr, endpoint=False, dtype=np.float32)
+
+    # 1. Near silence
+    quiet = np.random.default_rng(0).normal(0, 0.001, sr).astype(np.float32)
+    q_scores = analyze_chunk_numpy(quiet, sr)
+    assert "Silence" in q_scores
+
+    # 2. 2.5 kHz medical monitor beep
+    beep = (0.15 * np.sin(2.0 * np.pi * 2500.0 * t)).astype(np.float32)
+    b_scores = analyze_chunk_numpy(beep, sr)
+    assert b_scores.get("Beep, bleep", 0.0) >= 0.3
+
+    # 3. AudioMonitor in numpy mode marks alerts as needing Gemini verification
+    mon = AudioMonitor(backend="numpy", alarm_min_consecutive_sec=2)
+    ev1, _ = mon.process_chunk(beep, now=100.0)
+    ev2, _ = mon.process_chunk(beep, now=101.0)
+    assert ev1 == []
+    assert len(ev2) == 1 and ev2[0].kind == "monitor_alarm" and ev2[0].needs_vlm_verification is True
+    assert mon.get_recent_pcm().size == 2 * sr
+
+
+def test_tube_guard_motion_only_termux_mode() -> None:
+    import numpy as np
+    from src.tube_guard import TubeGuard
+
+    guard = TubeGuard(use_pose=False, dwell_seconds=1.0, alert_cooldown_sec=60)
+    base = np.full((270, 480, 3), 80, dtype=np.uint8)
+    moved = base.copy()
+    moved[80:140, 100:160] = 200
+
+    a0 = guard.process_frame(base, now=100.0)
+    assert a0.should_verify_with_vlm is False
+    a1 = guard.process_frame(moved, now=100.5)
+    assert a1.should_verify_with_vlm is False
+    a2 = guard.process_frame(base, now=101.6)
+    assert a2.should_verify_with_vlm is True
+    guard.close()
