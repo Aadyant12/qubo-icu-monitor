@@ -622,3 +622,13 @@ def test_notifier_channels_filter_only_invokes_selected_channel(monkeypatch) -> 
     )
     assert res == {"ntfy": "ok"}
     assert called == ["ntfy"]
+
+
+def test_qubopy_stop_stream_patched_to_v1() -> None:
+    import qubopy.client
+    import qubopy.const
+    from src.session import patch_qubopy_stop_stream
+
+    patch_qubopy_stop_stream()
+    assert "/stream-manager/api/v1/" in qubopy.const.PATH_STOP_STREAM
+    assert qubopy.client.PATH_STOP_STREAM == qubopy.const.PATH_START_STREAM

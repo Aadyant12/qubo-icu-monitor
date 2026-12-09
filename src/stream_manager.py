@@ -108,11 +108,11 @@ class QuboStreamManager:
             return self._last_error_code == "ERR_STM_003"
 
     def _terminate_children(self) -> None:
-        for proc in (self._ffmpeg_proc, self._qubopy_proc):
+        for proc, wait_sec in ((self._ffmpeg_proc, 3.0), (self._qubopy_proc, 5.0)):
             if proc is not None and proc.poll() is None:
                 try:
                     proc.terminate()
-                    proc.wait(timeout=3.0)
+                    proc.wait(timeout=wait_sec)
                 except Exception:
                     try:
                         proc.kill()
@@ -133,9 +133,7 @@ class QuboStreamManager:
                 qubopy_cmd = [
                     sys.executable,
                     "-m",
-                    "qubopy",
-                    "stream",
-                    "--pipe",
+                    "src.qubo_pipe",
                     "--device-id",
                     self.device_id,
                     "--quality",

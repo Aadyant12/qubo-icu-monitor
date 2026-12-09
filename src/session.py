@@ -8,8 +8,20 @@ from pathlib import Path
 from typing import Any
 
 from qubopy import QuboAuth, QuboClient
+import qubopy.client as _qubopy_client
+import qubopy.const as _qubopy_const
 
 DEFAULT_SESSION_PATH = Path.home() / ".qubopy_session.json"
+
+
+def patch_qubopy_stop_stream() -> None:
+    """Fix qubopy's stop_live_stream endpoint (v2 returns HTTP 500; v1 cleanly closes the session)."""
+    v1_path = _qubopy_const.PATH_START_STREAM
+    _qubopy_const.PATH_STOP_STREAM = v1_path
+    _qubopy_client.PATH_STOP_STREAM = v1_path
+
+
+patch_qubopy_stop_stream()
 
 
 class SessionNotFoundError(RuntimeError):
