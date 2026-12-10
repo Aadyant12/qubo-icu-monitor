@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import os
 import signal
 import sys
@@ -67,7 +68,11 @@ class ICUBackupAgent:
         try:
             self.vision = GeminiVisionAnalyzer(
                 model=str(vision_cfg.get("model", "gemini-3.5-flash-lite")),
+                vitals_model=str(vision_cfg.get("vitals_model") or "") or None,
                 daily_budget=int(vision_cfg.get("daily_request_budget", 420)),
+                media_resolution=str(vision_cfg.get("media_resolution", "high")),
+                monitor_enhance_enabled=bool(vision_cfg.get("monitor_enhance_enabled", True)),
+                monitor_enhance_mode=str(vision_cfg.get("monitor_enhance_mode", "auto")),
             )
         except ValueError as exc:
             print(f"[WARN] {exc}")
@@ -196,8 +201,22 @@ class ICUBackupAgent:
             )
             return
 
+        vision_cfg = self.cfg.get("vision", {})
+        enhance_enabled = bool(vision_cfg.get("monitor_enhance_enabled", True))
+        enhance_mode = str(vision_cfg.get("monitor_enhance_mode", "auto"))
+        temporal_n = int(vision_cfg.get("temporal_denoise_frames", 5))
+        recent_frames = None
+        if enhance_enabled and temporal_n > 1 and hasattr(self.stream, "get_recent_frames"):
+            recent_frames = self.stream.get_recent_frames(count=temporal_n)
+
+        read_fn = self.vision.read_vitals
+        accepts_recent = "recent_frames" in inspect.signature(read_fn).parameters
+
         try:
-            reading = await asyncio.to_thread(self.vision.read_vitals, frame)
+            if accepts_recent:
+                reading = await asyncio.to_thread(read_fn, frame, recent_frames=recent_frames)
+            else:
+                reading = await asyncio.to_thread(read_fn, frame)
         except Exception as exc:
             print(f"[WARN] Gemini vitals read failed ({reason}): {exc}")
             if reason == "absence_confirm":
@@ -219,9 +238,13 @@ class ICUBackupAgent:
             bp_dia=reading.bp_dia,
             notes=reading.notes,
         )
+        used_enhance = getattr(self.vision, "_last_enhance_mode", None) or "off"
+        banners_str = f" banners={reading.screen_status_banners}" if reading.screen_status_banners else ""
         print(
             f"[VITALS][{reason}] visible={reading.monitor_visible} readable={reading.readable} "
-            f"HR={reading.hr} SpO2={reading.spo2} BP={reading.bp_sys}/{reading.bp_dia} "
+            f"waves={reading.waveforms_active} enhance={used_enhance} "
+            f"HR={reading.hr}({reading.hr_raw_text}) SpO2={reading.spo2}({reading.spo2_raw_text}) "
+            f"BP={reading.bp_sys}/{reading.bp_dia}({reading.bp_raw_text}){banners_str} "
             f"bed_visible={reading.bed_visible} on_bed={reading.patient_on_bed}({reading.bed_confidence}) "
             f"off_flat={reading.monitor_vitals_off_or_flat} "
             f"(quota {self.vision.quota.used_today}/{self.vision.quota.daily_budget}) {reading.notes}"
@@ -250,7 +273,12 @@ class ICUBackupAgent:
                 self._last_vitals_summary_ts = ts_now
                 urgent_sent = True
                 annotated = annotate_vitals_frame(
-                    frame, reading, thresholds=thresholds, breaches=breaches
+                    frame,
+                    reading,
+                    thresholds=thresholds,
+                    breaches=breaches,
+                    enhance_monitor_inset=enhance_enabled,
+                    enhance_mode=enhance_mode,
                 )
                 await self._send_and_log(
                     alert_type="vitals",
@@ -274,7 +302,12 @@ class ICUBackupAgent:
         ):
             self._last_vitals_summary_ts = ts_now
             annotated = annotate_vitals_frame(
-                frame, reading, thresholds=thresholds, breaches=[]
+                frame,
+                reading,
+                thresholds=thresholds,
+                breaches=[],
+                enhance_monitor_inset=enhance_enabled,
+                enhance_mode=enhance_mode,
             )
             title = "Hourly Vitals Update" if summary_interval == 3600 else "Periodic Vitals Update"
             tags = "heart,white_check_mark" if reading.readable else "eyes,warning"
@@ -329,9 +362,14 @@ class ICUBackupAgent:
                     )
 
                 if has_live_vitals(reading):
+                    vision_cfg = self.cfg.get("vision", {})
                     msg = f"{msg} | {format_vitals_summary(reading)}"
                     attach_frame = annotate_vitals_frame(
-                        frame, reading, thresholds=thresholds
+                        frame,
+                        reading,
+                        thresholds=thresholds,
+                        enhance_monitor_inset=bool(vision_cfg.get("monitor_enhance_enabled", True)),
+                        enhance_mode=str(vision_cfg.get("monitor_enhance_mode", "auto")),
                     )
                 else:
                     if reading.notes:

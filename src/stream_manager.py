@@ -156,7 +156,7 @@ class QuboStreamManager:
                     "-vf",
                     f"fps={self.video_fps}",
                     "-q:v",
-                    "4",
+                    "2",
                     "-f",
                     "image2pipe",
                     "-vcodec",

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import datetime
 import io
-import json
 import os
+import re
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -16,71 +16,151 @@ from google.genai import types
 from PIL import Image
 from pydantic import BaseModel, Field
 
+from src.monitor_enhance import (
+    MonitorBoxTracker,
+    box_iou,
+    crop_monitor_region,
+    denoise_frames_temporal,
+    enhance_monitor_crop,
+    parse_norm_box_px,
+)
+
 
 class VitalsReading(BaseModel):
-    """Structured output returned by Gemini when inspecting the multiparameter monitor."""
+    """Structured output returned by Gemini when inspecting the multiparameter monitor & bed.
 
+    Fields are intentionally ordered evidence-first (status banners, waveforms, raw literal text,
+    and people postures BEFORE parsed numbers and bed determinations) to prevent autoregressive
+    hallucination of typical vital signs or mistaking standing staff for the patient.
+    """
+
+    # --- 1. Monitor visual evidence (generated FIRST) ---
     monitor_visible: bool = Field(
         description="True if a patient vital-signs monitor screen is visible anywhere in the frame."
     )
+    screen_status_banners: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Exact warning/status text visibly printed on the monitor screen, e.g. "
+            "['ECG Leads Off', 'SpO2 Sensor Off', 'Standby']. Empty list if none visible."
+        ),
+    )
+    waveforms_active: bool = Field(
+        default=False,
+        description=(
+            "True ONLY if at least one waveform trace on the monitor shows live oscillating peaks/waves "
+            "(heartbeat spikes, pleth pulses, breathing waves). False if all traces are flat horizontal "
+            "lines, dashed lines, blank, off, or unreadable."
+        ),
+    )
+    hr_raw_text: str | None = Field(
+        default=None,
+        description=(
+            "Exact literal characters printed in the HR/ECG numeric slot (e.g. '82', '--', '---', "
+            "'blank', 'unreadable'). Never invent digits when dashes or blank space are shown."
+        ),
+    )
+    spo2_raw_text: str | None = Field(
+        default=None,
+        description=(
+            "Exact literal characters printed in the SpO2 numeric slot (e.g. '98', '--', '---', "
+            "'blank', 'unreadable'). Never invent digits when dashes or blank space are shown."
+        ),
+    )
+    bp_raw_text: str | None = Field(
+        default=None,
+        description=(
+            "Exact literal characters printed in the NIBP/BP numeric slot (e.g. '124/78', '--/--', "
+            "'blank', 'unreadable'). Never invent digits when dashes or blank space are shown."
+        ),
+    )
+
+    # --- 2. Monitor state & parsed numeric vitals ---
+    monitor_vitals_off_or_flat: bool = Field(
+        default=False,
+        description=(
+            "True ONLY if you can clearly verify that all vitals on the patient monitor are off or flat — "
+            "i.e., the monitor screen is powered off/blank/dark OR shows only flatlines, dashes ('--', '--/--'), "
+            "zeros, or detached-sensor/standby state with NO active waveforms or live HR/SpO2/BP readings. "
+            "Must be False if ANY live vital sign number or active waveform is visible, OR if the monitor "
+            "is unreadable due to glare/bloom/blur/obstruction or not visible in the frame."
+        ),
+    )
     readable: bool = Field(
         description=(
-            "True ONLY if at least one numeric vital sign is genuinely sharp and legible. "
-            "Must be False if digits are overexposed/bloomed into white blobs or obstructed."
+            "True ONLY if at least one numeric vital sign is genuinely sharp, positive, and unmistakable "
+            "(matching hr_raw_text/spo2_raw_text/bp_raw_text). Must be False if slots show dashes ('--'), "
+            "are blank, or are overexposed/bloomed into white blobs or obstructed."
         )
     )
-    hr: int | None = Field(default=None, description="Heart rate (bpm), or null if unreadable.")
-    spo2: int | None = Field(default=None, description="Oxygen saturation SpO2 (%), or null if unreadable.")
-    bp_sys: int | None = Field(default=None, description="Systolic blood pressure (mmHg), or null if unreadable.")
-    bp_dia: int | None = Field(default=None, description="Diastolic blood pressure (mmHg), or null if unreadable.")
+    hr: int | None = Field(
+        default=None,
+        description="Heart rate (bpm) matching hr_raw_text, or null if dashes/blank/unreadable.",
+    )
+    spo2: int | None = Field(
+        default=None,
+        description="Oxygen saturation SpO2 (%) matching spo2_raw_text, or null if dashes/blank/unreadable.",
+    )
+    bp_sys: int | None = Field(
+        default=None,
+        description="Systolic blood pressure (mmHg) matching bp_raw_text, or null if dashes/blank/unreadable.",
+    )
+    bp_dia: int | None = Field(
+        default=None,
+        description="Diastolic blood pressure (mmHg) matching bp_raw_text, or null if dashes/blank/unreadable.",
+    )
+
+    # --- 3. Bounding boxes (0-1000 normalized to Image 1 full room frame) ---
     monitor_box: list[int] | None = Field(
         default=None,
-        description="Bounding box [ymin, xmin, ymax, xmax] (0-1000 normalized) of the patient monitor screen, or null.",
+        description="Bounding box [ymin, xmin, ymax, xmax] (0-1000 normalized to Image 1) of the patient monitor screen, or null.",
     )
     hr_box: list[int] | None = Field(
         default=None,
-        description="Bounding box [ymin, xmin, ymax, xmax] (0-1000 normalized) of the HR digits read as `hr`, or null.",
+        description="Bounding box [ymin, xmin, ymax, xmax] (0-1000 normalized to Image 1) of the HR digits read as `hr`, or null.",
     )
     spo2_box: list[int] | None = Field(
         default=None,
-        description="Bounding box [ymin, xmin, ymax, xmax] (0-1000 normalized) of the SpO2 digits read as `spo2`, or null.",
+        description="Bounding box [ymin, xmin, ymax, xmax] (0-1000 normalized to Image 1) of the SpO2 digits read as `spo2`, or null.",
     )
     bp_box: list[int] | None = Field(
         default=None,
-        description="Bounding box [ymin, xmin, ymax, xmax] (0-1000 normalized) of the BP digits read as `bp_sys`/`bp_dia`, or null.",
+        description="Bounding box [ymin, xmin, ymax, xmax] (0-1000 normalized to Image 1) of the BP digits read as `bp_sys`/`bp_dia`, or null.",
+    )
+
+    # --- 4. People & bed presence (evidence FIRST, then determination) ---
+    people_summary: str = Field(
+        default="",
+        description=(
+            "Brief factual description of every person visible and their posture/location, e.g. "
+            "'standing person behind bed holding a sheet (house help/caregiver); mattress surface hidden behind footboard' "
+            "or 'patient lying horizontally on bed under blanket; caregiver seated beside bed'."
+        ),
     )
     bed_visible: bool = Field(
         default=False,
         description=(
-            "True if the patient's hospital bed surface is clearly visible in the frame "
-            "(not panned away, not completely dark, and not heavily obstructed)."
+            "True ONLY if the top mattress/sleeping surface of the hospital bed is clearly visible in the frame "
+            "(NOT hidden behind the footboard, monitor, or a standing person, and not panned away or dark)."
         ),
     )
     patient_on_bed: bool | None = Field(
         default=None,
         description=(
-            "True if the patient is visibly lying or resting on the hospital bed (including under blankets/sheets). "
-            "False ONLY if the bed is clearly visible and unmistakably empty with no patient on it. "
-            "Null if uncertain, obscured, or bed_visible is False."
+            "True ONLY if a person is visibly LYING/RECLINING horizontally on the hospital bed mattress "
+            "(including under blankets/sheets). NEVER count a standing or walking person near/behind the bed "
+            "(house help, caregiver, visitor) as the patient. "
+            "False ONLY if the bed mattress surface is clearly visible and unmistakably empty with no patient on it. "
+            "Null if uncertain, obscured by the footboard/monitor, or bed_visible is False."
         ),
     )
     bed_confidence: str = Field(
         default="low",
         description="'high', 'medium', or 'low' confidence for the patient_on_bed determination.",
     )
-    monitor_vitals_off_or_flat: bool = Field(
-        default=False,
-        description=(
-            "True ONLY if you can clearly verify that all vitals on the patient monitor are off or flat — "
-            "i.e., the monitor screen is powered off/blank/dark OR shows only flatlines, dashes ('--'), "
-            "zeros, or detached-sensor/standby state with NO active waveforms or live HR/SpO2/BP readings. "
-            "Must be False if ANY live vital sign number or active waveform is visible, OR if the monitor "
-            "is unreadable due to glare/bloom/blur/obstruction or not visible in the frame."
-        ),
-    )
     notes: str = Field(
         default="",
-        description="Brief reason if unreadable (e.g. 'night vision glare', 'caregiver blocking') or brief observation.",
+        description="Brief reason if unreadable/off/flat (e.g. 'ECG Leads Off, dashes shown', 'night vision glare') or brief observation.",
     )
 
 
@@ -140,6 +220,97 @@ class DailyQuotaTracker:
     def used_today(self) -> int:
         self._roll_if_needed()
         return self._used
+
+
+_NON_READING_TOKENS = ("unreadable", "blank", "none", "null", "off", "n/a", "?", "dash")
+
+
+def _extract_raw_ints(raw_text: str | None) -> list[int]:
+    """Extract positive integer tokens from a literal slot transcription, returning [] for dashes/unreadable."""
+    if not raw_text:
+        return []
+    lowered = raw_text.strip().lower()
+    if not lowered or any(tok in lowered for tok in _NON_READING_TOKENS):
+        return []
+    return [int(tok) for tok in re.findall(r"\d+", lowered)]
+
+
+def sanitize_vitals_reading(reading: VitalsReading) -> VitalsReading:
+    """Apply deterministic cross-checks against raw screen evidence to suppress hallucinated vitals.
+
+    Clears any numeric vital whose value is physiologically impossible or not backed by its
+    transcribed `*_raw_text`, and reconciles `readable`, `monitor_vitals_off_or_flat`, and
+    `bed_visible`/`patient_on_bed` consistency.
+    """
+    updates: dict[str, Any] = {}
+
+    hr = reading.hr
+    hr_box = reading.hr_box
+    hr_ints = _extract_raw_ints(reading.hr_raw_text)
+    if hr is not None and (not (20 <= hr <= 260) or hr not in hr_ints):
+        hr = None
+        hr_box = None
+
+    spo2 = reading.spo2
+    spo2_box = reading.spo2_box
+    spo2_ints = _extract_raw_ints(reading.spo2_raw_text)
+    if spo2 is not None and (not (40 <= spo2 <= 100) or spo2 not in spo2_ints):
+        spo2 = None
+        spo2_box = None
+
+    bp_sys = reading.bp_sys
+    bp_dia = reading.bp_dia
+    bp_box = reading.bp_box
+    bp_ints = _extract_raw_ints(reading.bp_raw_text)
+    if bp_sys is not None and (not (40 <= bp_sys <= 260) or bp_sys not in bp_ints):
+        bp_sys = None
+    if bp_dia is not None and (not (20 <= bp_dia <= 180) or bp_dia not in bp_ints):
+        bp_dia = None
+    if bp_sys is not None and bp_dia is not None and bp_sys <= bp_dia:
+        bp_sys = None
+        bp_dia = None
+    if bp_sys is None and bp_dia is None:
+        bp_box = None
+
+    if not reading.monitor_visible:
+        hr = spo2 = bp_sys = bp_dia = None
+        hr_box = spo2_box = bp_box = None
+
+    has_any_valid_vital = any(val is not None for val in (hr, spo2, bp_sys, bp_dia))
+    readable = bool(reading.readable and reading.monitor_visible and has_any_valid_vital)
+    if not readable:
+        hr = spo2 = bp_sys = bp_dia = None
+        hr_box = spo2_box = bp_box = None
+
+    monitor_off_flat = bool(reading.monitor_vitals_off_or_flat)
+    if not reading.monitor_visible or readable or reading.waveforms_active:
+        monitor_off_flat = False
+
+    # Cannot determine patient presence/absence on the bed when the mattress surface isn't visible.
+    patient_on_bed = reading.patient_on_bed
+    bed_confidence = (reading.bed_confidence or "low").strip().lower()
+    if bed_confidence not in ("high", "medium", "low"):
+        bed_confidence = "low"
+    if not reading.bed_visible:
+        patient_on_bed = None
+        bed_confidence = "low"
+
+    updates.update(
+        {
+            "readable": readable,
+            "hr": hr,
+            "spo2": spo2,
+            "bp_sys": bp_sys,
+            "bp_dia": bp_dia,
+            "hr_box": hr_box,
+            "spo2_box": spo2_box,
+            "bp_box": bp_box,
+            "monitor_vitals_off_or_flat": monitor_off_flat,
+            "patient_on_bed": patient_on_bed,
+            "bed_confidence": bed_confidence,
+        }
+    )
+    return reading.model_copy(update=updates)
 
 
 def bgr_to_pil(frame_bgr: np.ndarray, max_width: int = 1280) -> Image.Image:
@@ -253,6 +424,9 @@ def format_vitals_summary(
         else:
             parts.append("BP: --")
         summary = " | ".join(parts)
+    elif reading.monitor_visible and reading.monitor_vitals_off_or_flat:
+        banners = ", ".join(reading.screen_status_banners[:2])
+        summary = f"Monitor vitals off/flat ({banners})" if banners else "Monitor visible, vitals off/flat"
     elif reading.monitor_visible:
         summary = "Monitor visible, digits unreadable"
     else:
@@ -269,25 +443,7 @@ def _parse_norm_box(
     box: Sequence[int] | None, width: int, height: int
 ) -> tuple[int, int, int, int] | None:
     """Convert normalized [ymin, xmin, ymax, xmax] (0-1000) to pixel (x1, y1, x2, y2)."""
-    if not box or len(box) != 4:
-        return None
-    try:
-        ymin, xmin, ymax, xmax = (int(v) for v in box)
-    except (TypeError, ValueError):
-        return None
-    ymin = max(0, min(1000, ymin))
-    xmin = max(0, min(1000, xmin))
-    ymax = max(0, min(1000, ymax))
-    xmax = max(0, min(1000, xmax))
-    if ymax <= ymin or xmax <= xmin:
-        return None
-    x1 = int(round(xmin * width / 1000.0))
-    y1 = int(round(ymin * height / 1000.0))
-    x2 = int(round(xmax * width / 1000.0))
-    y2 = int(round(ymax * height / 1000.0))
-    if (x2 - x1) < 2 or (y2 - y1) < 2:
-        return None
-    return (x1, y1, x2, y2)
+    return parse_norm_box_px(box, width, height)
 
 
 def _draw_label_pill(
@@ -334,8 +490,10 @@ def annotate_vitals_frame(
     thresholds: dict[str, Any] | None = None,
     breaches: Sequence[str] | None = None,
     max_width: int = 1600,
+    enhance_monitor_inset: bool = True,
+    enhance_mode: str = "auto",
 ) -> np.ndarray:
-    """Render bounding boxes, a zoomed monitor inset, and a top HUD showing what Gemini recognized."""
+    """Render bounding boxes, an enhanced zoomed monitor inset, and a top HUD of Gemini's reading."""
     canvas = frame_bgr.copy()
     h, w = canvas.shape[:2]
     if w > max_width:
@@ -361,6 +519,7 @@ def annotate_vitals_frame(
     color_cyan = (235, 200, 45)
     color_yellow = (45, 205, 250)
     color_amber = (35, 165, 245)
+    color_slate = (170, 175, 185)
     color_monitor = (230, 230, 230)
 
     # Build recognized metric overlays: (box_norm, label, bgr_color)
@@ -425,6 +584,9 @@ def annotate_vitals_frame(
     elif reading.readable:
         status_tag = "VITALS OK"
         status_color = color_green
+    elif reading.monitor_visible and reading.monitor_vitals_off_or_flat:
+        status_tag = "OFF / FLAT"
+        status_color = color_slate
     elif reading.monitor_visible:
         status_tag = "UNREADABLE"
         status_color = color_amber
@@ -466,7 +628,7 @@ def annotate_vitals_frame(
         10,
         10,
         bg_bgr=status_color,
-        fg_bgr=(15, 15, 15) if status_color in (color_green, color_amber) else (255, 255, 255),
+        fg_bgr=(15, 15, 15) if status_color in (color_green, color_amber, color_slate) else (255, 255, 255),
         font_scale=banner_font_scale,
         thickness=2,
     )
@@ -486,14 +648,14 @@ def annotate_vitals_frame(
         )
         y_cursor += line_step
 
-    # 4. Zoomed Picture-in-Picture inset of the monitor when monitor is small in the room view
+    # 4. Zoomed Picture-in-Picture inset of the monitor (enhanced to match Gemini's close-up view)
     if mon_px is not None:
         mx1, my1, mx2, my2 = mon_px
         mw = mx2 - mx1
         mh = my2 - my1
         if mw > 10 and mh > 10 and (mw < int(w * 0.55) or mh < int(h * 0.55)):
-            pad_x = max(8, int(round(mw * 0.12)))
-            pad_y = max(8, int(round(mh * 0.12)))
+            pad_x = max(8, int(round(mw * 0.08)))
+            pad_y = max(8, int(round(mh * 0.08)))
             cx1 = max(0, mx1 - pad_x)
             cy1 = max(0, my1 - pad_y)
             cx2 = min(w, mx2 + pad_x)
@@ -511,7 +673,20 @@ def annotate_vitals_frame(
                     target_w = max(120, int(round(cw * zoom_scale)))
 
                 if target_w < w - 24 and target_h < h - banner_h - 36:
-                    inset = cv2.resize(crop, (target_w, target_h), interpolation=cv2.INTER_CUBIC)
+                    inset_title = "Monitor Zoom (Gemini View)"
+                    if enhance_monitor_inset:
+                        enhanced_crop, resolved_mode = enhance_monitor_crop(
+                            crop, frame_bgr=clean_base, mode=enhance_mode, target_width=target_w
+                        )
+                        inset = cv2.resize(
+                            enhanced_crop, (target_w, target_h), interpolation=cv2.INTER_AREA
+                            if enhanced_crop.shape[1] >= target_w
+                            else cv2.INTER_CUBIC,
+                        )
+                        inset_title = f"Monitor Zoom (Enhanced: {resolved_mode})"
+                    else:
+                        inset = cv2.resize(crop, (target_w, target_h), interpolation=cv2.INTER_CUBIC)
+
                     # Draw metric boxes translated into zoomed inset coordinates
                     for box_norm, label, color in metric_items:
                         px = _parse_norm_box(box_norm, w, h)
@@ -567,10 +742,10 @@ def annotate_vitals_frame(
                         )
                         cv2.putText(
                             canvas,
-                            "Monitor Zoom (Gemini View)",
+                            inset_title,
                             (px_left + 8, px_top + 17),
                             cv2.FONT_HERSHEY_SIMPLEX,
-                            0.52,
+                            0.50,
                             (235, 235, 235),
                             1,
                             cv2.LINE_AA,
@@ -583,15 +758,82 @@ def annotate_vitals_frame(
     return canvas
 
 
+def _resolve_media_resolution(level: str | None) -> Any | None:
+    """Map config string ('high'/'medium'/'low') to google.genai.types.MediaResolution enum."""
+    enum_cls = getattr(types, "MediaResolution", None)
+    if enum_cls is None or not level:
+        return None
+    mapping = {
+        "high": getattr(enum_cls, "MEDIA_RESOLUTION_HIGH", None),
+        "medium": getattr(enum_cls, "MEDIA_RESOLUTION_MEDIUM", None),
+        "low": getattr(enum_cls, "MEDIA_RESOLUTION_LOW", None),
+    }
+    return mapping.get(level.strip().lower())
+
+
+def _build_vitals_prompt(*, has_enhanced_crop: bool, lighting_mode: str | None = None) -> str:
+    if has_enhanced_crop:
+        image_intro = (
+            "You are given TWO images of the same moment from a home ICU backup camera:\n"
+            "- Image 1: Full room view (use this for bed presence, people in the room, and ALL bounding boxes).\n"
+            f"- Image 2: Zoomed, contrast-enhanced close-up of the patient monitor screen "
+            f"(lighting mode: {lighting_mode or 'auto'}). Use Image 2 as your primary source to read "
+            "status text, waveforms, dashes, and vital digits.\n"
+        )
+    else:
+        image_intro = (
+            "Locate the multiparameter patient monitor screen and inspect the hospital bed in this room photo "
+            "(the camera can rotate, so positions may vary).\n"
+        )
+
+    return (
+        "You are assisting a family with a home ICU backup camera monitor.\n"
+        f"{image_intro}"
+        "CRITICAL SAFETY RULES — VITALS (FOLLOW IN ORDER):\n"
+        "1. First inspect the monitor screen for status banners (e.g. 'ECG Leads Off', 'SpO2 Sensor Off', 'Standby') "
+        "and whether any waveform trace shows live oscillating peaks/waves vs flat horizontal lines.\n"
+        "2. Transcribe the EXACT literal characters printed in each numeric slot (`hr_raw_text`, `spo2_raw_text`, "
+        "`bp_raw_text`) — e.g. '84', '--', '---', '--/--', 'blank', or 'unreadable'.\n"
+        "3. If a slot shows dashes ('--', '--/--'), is blank, shows 'Leads Off' / flatlines, or is blurred / "
+        "overexposed into white blobs, you MUST put null for that numeric field and NEVER guess or hallucinate "
+        "typical medical numbers (like 89, 99, 120/80, 134/78).\n"
+        "4. Set `readable=true` ONLY if at least one numeric vital sign has genuinely sharp, positive, unmistakable "
+        "digits matching its `*_raw_text`.\n"
+        "5. Set `monitor_vitals_off_or_flat=true` ONLY if you can clearly see the monitor screen and confirm it is "
+        "powered OFF (blank/dark) OR powered ON with all waveforms flat/absent and numeric slots showing only "
+        "dashes ('--', '--/--'), blank, zeros, or sensor-off/standby state. If the monitor is out of frame, "
+        "blocked, blurred, or white-glared so you cannot tell, set `monitor_vitals_off_or_flat=false`.\n"
+        "CRITICAL SAFETY RULES — PEOPLE & BED PRESENCE:\n"
+        "1. First describe every visible person and their posture in `people_summary` (standing/walking vs lying horizontally).\n"
+        "2. A person STANDING, walking, leaning, or working near/behind the bed (house help, caregiver, nurse, family "
+        "holding sheets/cleaning/assisting) is NEVER the patient. NEVER set `patient_on_bed=true` for a standing person.\n"
+        "3. Set `bed_visible=true` ONLY if the top mattress/sleeping surface of the hospital bed is clearly visible. "
+        "If the camera is positioned behind the footboard and the footboard/monitor hides the mattress surface, "
+        "you MUST set `bed_visible=false`, `patient_on_bed=null`, and `bed_confidence='low'`.\n"
+        "4. Set `patient_on_bed=true` ONLY if someone is visibly LYING or RECLINING horizontally on the mattress "
+        "(even if mostly covered by blankets).\n"
+        "5. Set `patient_on_bed=false` ONLY if the top mattress surface is clearly visible and unmistakably empty.\n"
+        "BOUNDING BOXES (for visual verification overlay):\n"
+        "- ALL boxes (`monitor_box`, `hr_box`, `spo2_box`, `bp_box`) MUST use integer [ymin, xmin, ymax, xmax] "
+        "coordinates normalized 0-1000 relative to Image 1 (the full room frame).\n"
+        "- Return `monitor_box` whenever the monitor screen is visible; return `hr_box`/`spo2_box`/`bp_box` ONLY "
+        "around sharp digits you actually read (otherwise null).\n"
+    )
+
+
 class GeminiVisionAnalyzer:
-    """Wrapper around Google GenAI SDK with strict schemas and free-tier quota guard."""
+    """Wrapper around Google GenAI SDK with strict schemas, monitor enhancement, and quota guard."""
 
     def __init__(
         self,
         *,
         api_key: str | None = None,
         model: str = "gemini-3.5-flash-lite",
+        vitals_model: str | None = None,
         daily_budget: int = 420,
+        media_resolution: str = "high",
+        monitor_enhance_enabled: bool = True,
+        monitor_enhance_mode: str = "auto",
     ) -> None:
         key = (api_key or os.getenv("GEMINI_API_KEY") or "").strip()
         if not key:
@@ -601,54 +843,144 @@ class GeminiVisionAnalyzer:
             )
         self.client = genai.Client(api_key=key)
         self.model = model
+        self.vitals_model = (vitals_model or "").strip() or model
         self.quota = DailyQuotaTracker(daily_budget=daily_budget)
+        self.media_resolution = media_resolution
+        self.monitor_enhance_enabled = monitor_enhance_enabled
+        self.monitor_enhance_mode = monitor_enhance_mode
+        self._monitor_tracker = MonitorBoxTracker()
+        self._last_enhance_mode: str | None = None
 
-    def read_vitals(self, frame_bgr: np.ndarray) -> VitalsReading | None:
-        """Locate the patient monitor anywhere in the frame and extract legible vital signs."""
+    def _prepare_enhanced_monitor_crop(
+        self,
+        frame_bgr: np.ndarray,
+        monitor_box: Sequence[int],
+        recent_frames: Sequence[np.ndarray] | None = None,
+    ) -> tuple[np.ndarray, str] | None:
+        """Crop the monitor (with fast per-crop temporal denoising if recent frames exist) and enhance it."""
+        cropped = crop_monitor_region(frame_bgr, monitor_box, pad_ratio=0.08)
+        if cropped is None:
+            return None
+        base_crop, (cx1, cy1, cx2, cy2) = cropped
+
+        if recent_frames and len(recent_frames) > 1:
+            fh, fw = frame_bgr.shape[:2]
+            crop_stack = [
+                f[cy1:cy2, cx1:cx2]
+                for f in recent_frames
+                if f.shape[0] == fh and f.shape[1] == fw
+            ]
+            if len(crop_stack) > 1:
+                base_crop = denoise_frames_temporal(crop_stack, max_frames=5, max_scene_diff=12.0)
+
+        enhanced, resolved_mode = enhance_monitor_crop(
+            base_crop,
+            frame_bgr=frame_bgr,
+            mode=self.monitor_enhance_mode,
+            target_width=960,
+        )
+        self._last_enhance_mode = resolved_mode
+        return enhanced, resolved_mode
+
+    def _request_vitals(
+        self,
+        full_img: Image.Image,
+        *,
+        enhanced_crop_img: Image.Image | None = None,
+        lighting_mode: str | None = None,
+    ) -> VitalsReading:
+        prompt = _build_vitals_prompt(
+            has_enhanced_crop=enhanced_crop_img is not None,
+            lighting_mode=lighting_mode,
+        )
+        contents: list[Any] = [prompt, full_img]
+        if enhanced_crop_img is not None:
+            contents.append(enhanced_crop_img)
+
+        cfg_kwargs: dict[str, Any] = {
+            "response_mime_type": "application/json",
+            "response_schema": VitalsReading,
+            "temperature": 0.0,
+        }
+        med_res = _resolve_media_resolution(self.media_resolution)
+        if med_res is not None:
+            cfg_kwargs["media_resolution"] = med_res
+
+        self.quota.record()
+        response = self.client.models.generate_content(
+            model=self.vitals_model,
+            contents=contents,
+            config=types.GenerateContentConfig(**cfg_kwargs),
+        )
+        raw_reading = VitalsReading.model_validate_json(response.text)
+        return sanitize_vitals_reading(raw_reading)
+
+    def read_vitals(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        recent_frames: Sequence[np.ndarray] | None = None,
+    ) -> VitalsReading | None:
+        """Locate the patient monitor, enhance its close-up crop, and extract verified vital signs."""
         if not self.quota.can_spend():
             print(f"[WARN] Daily Gemini budget ({self.quota.daily_budget}) reached; skipping vitals read.")
             return None
 
-        # Keep full native resolution (up to 2560px QHD) so small monitor numbers stay sharp.
-        img = bgr_to_pil(frame_bgr, max_width=2560)
-        prompt = (
-            "You are assisting a family with a home ICU backup camera monitor.\n"
-            "Locate the multiparameter patient monitor screen and inspect the hospital bed in this room photo "
-            "(the camera can rotate, so positions may vary).\n"
-            "CRITICAL SAFETY RULES — VITALS:\n"
-            "- Only report numeric values for HR (heart rate), SpO2 (oxygen %), and BP (systolic/diastolic) "
-            "if the individual digits are genuinely sharp and unmistakable.\n"
-            "- If the digits are blurred, too small, blocked by a person, or overexposed/bloomed into "
-            "solid white blobs (common in infrared night vision), you MUST return readable=false and null "
-            "for those fields. NEVER guess or hallucinate medical numbers.\n"
-            "- Set monitor_vitals_off_or_flat=true ONLY if you can clearly see the patient monitor screen "
-            "and confirm it is either powered OFF (blank/dark screen) OR powered ON with all vital signs "
-            "off/flatlined/dashed ('--')/zero and NO active waveforms or live numbers. "
-            "If the monitor is out of frame, blocked, blurred, or white-glared so you cannot tell, "
-            "you MUST set monitor_vitals_off_or_flat=false.\n"
-            "CRITICAL SAFETY RULES — BED PRESENCE:\n"
-            "- Set bed_visible=true if the hospital bed surface is clearly visible in the frame.\n"
-            "- Set patient_on_bed=true if the patient is lying/resting on the bed (even if mostly covered by blankets).\n"
-            "- Set patient_on_bed=false ONLY if the bed is clearly visible and unmistakably empty with no patient on it.\n"
-            "- If you are unsure or the bed is obstructed/out of view, return patient_on_bed=null and bed_confidence='low'.\n"
-            "BOUNDING BOXES (for visual verification overlay):\n"
-            "- All boxes use [ymin, xmin, ymax, xmax] integer coordinates normalized to 0-1000.\n"
-            "- If the patient monitor screen is visible, return its box in monitor_box.\n"
-            "- For each vital you successfully read (hr, spo2, bp_sys/bp_dia), return the tight box around "
-            "those exact digits on the monitor screen in hr_box, spo2_box, and bp_box; otherwise null.\n"
-        )
+        self._last_enhance_mode = None
+        cached_box = self._monitor_tracker.locate(frame_bgr) if self.monitor_enhance_enabled else None
 
-        self.quota.record()
-        response = self.client.models.generate_content(
-            model=self.model,
-            contents=[prompt, img],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=VitalsReading,
-                temperature=0.0,
-            ),
-        )
-        return VitalsReading.model_validate_json(response.text)
+        if cached_box is not None:
+            prep = self._prepare_enhanced_monitor_crop(frame_bgr, cached_box, recent_frames)
+            if prep is not None:
+                enhanced_bgr, mode = prep
+                full_img = bgr_to_pil(frame_bgr, max_width=1600)
+                crop_img = bgr_to_pil(enhanced_bgr, max_width=1024)
+                reading = self._request_vitals(
+                    full_img, enhanced_crop_img=crop_img, lighting_mode=mode
+                )
+                if reading.monitor_visible and reading.monitor_box:
+                    self._monitor_tracker.update(frame_bgr, reading.monitor_box)
+                    # If the monitor actually shifted substantially from our cached crop, do 1 refine pass.
+                    if box_iou(cached_box, reading.monitor_box) < 0.55 and self.quota.can_spend():
+                        prep2 = self._prepare_enhanced_monitor_crop(
+                            frame_bgr, reading.monitor_box, recent_frames
+                        )
+                        if prep2 is not None:
+                            enh2, mode2 = prep2
+                            reading = self._request_vitals(
+                                full_img,
+                                enhanced_crop_img=bgr_to_pil(enh2, max_width=1024),
+                                lighting_mode=mode2,
+                            )
+                            if reading.monitor_visible and reading.monitor_box:
+                                self._monitor_tracker.update(frame_bgr, reading.monitor_box)
+                return reading
+
+        # Discovery pass (first call after startup, or after a major camera pan):
+        # Keep full native resolution (up to 2560px QHD) to find monitor_box accurately.
+        full_img_hi = bgr_to_pil(frame_bgr, max_width=2560)
+        reading = self._request_vitals(full_img_hi)
+
+        if (
+            self.monitor_enhance_enabled
+            and reading.monitor_visible
+            and reading.monitor_box
+            and self.quota.can_spend()
+        ):
+            self._monitor_tracker.update(frame_bgr, reading.monitor_box)
+            prep = self._prepare_enhanced_monitor_crop(frame_bgr, reading.monitor_box, recent_frames)
+            if prep is not None:
+                enhanced_bgr, mode = prep
+                full_img = bgr_to_pil(frame_bgr, max_width=1600)
+                crop_img = bgr_to_pil(enhanced_bgr, max_width=1024)
+                refined = self._request_vitals(
+                    full_img, enhanced_crop_img=crop_img, lighting_mode=mode
+                )
+                if refined.monitor_visible and refined.monitor_box:
+                    self._monitor_tracker.update(frame_bgr, refined.monitor_box)
+                return refined
+
+        return reading
 
     def verify_tube_pull(self, frames_bgr: Sequence[np.ndarray]) -> TubeCheckResult | None:
         """Inspect a short 2-3 frame sequence to confirm whether the patient is reaching for tubes."""
@@ -662,12 +994,12 @@ class GeminiVisionAnalyzer:
         prompt = (
             "These sequential frames (~0.75s apart) are from a home ICU camera monitoring a reclining "
             "patient on a hospital bed (they may wear a safety mitt on one hand, and there may be a "
-            "caregiver resting or standing nearby).\n"
+            "caregiver or house help resting, standing, or working nearby).\n"
             "Answer carefully:\n"
             "1. Is the RECLINING PATIENT actively raising/moving their hand toward their face, nose, mouth, "
             "neck, or medical tubes/lines (risk of plucking tubes)?\n"
             "2. Is a caregiver standing/leaning right over the bed actively assisting the patient?\n"
-            "Ignore normal caregiver movement away from the bed."
+            "Ignore normal movement by standing caregivers or house help away from the patient."
         )
 
         self.quota.record()
@@ -731,7 +1063,7 @@ class GeminiVisionAnalyzer:
         img = bgr_to_pil(frame_bgr, max_width=1280)
         prompt = (
             "You are a helpful home-care camera assistant. Be factual, concise, and never guess "
-            "unreadable monitor digits.\n"
+            "unreadable monitor digits. Do not confuse standing house help or caregivers with the reclining patient.\n"
             f"User question: {question}"
         )
         self.quota.record()

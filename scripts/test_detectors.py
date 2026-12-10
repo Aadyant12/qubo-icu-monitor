@@ -95,8 +95,15 @@ def main() -> None:
         import yaml
 
         cfg = yaml.safe_load((PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8")) or {}
-        model_name = str((cfg.get("vision") or {}).get("model", "gemini-3.5-flash-lite"))
-        analyzer = GeminiVisionAnalyzer(model=model_name)
+        vision_cfg = cfg.get("vision") or {}
+        model_name = str(vision_cfg.get("model", "gemini-3.5-flash-lite"))
+        analyzer = GeminiVisionAnalyzer(
+            model=model_name,
+            vitals_model=str(vision_cfg.get("vitals_model") or "") or None,
+            media_resolution=str(vision_cfg.get("media_resolution", "high")),
+            monitor_enhance_enabled=bool(vision_cfg.get("monitor_enhance_enabled", True)),
+            monitor_enhance_mode=str(vision_cfg.get("monitor_enhance_mode", "auto")),
+        )
         test_bgr = cv2.imread(str(frame_path))
         reading = analyzer.read_vitals(test_bgr)
         print(f"  Model : {model_name}")

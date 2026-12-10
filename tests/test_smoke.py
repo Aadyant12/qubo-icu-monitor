@@ -14,6 +14,7 @@ from scripts.test_stream import parse_ffprobe_summary
 from src.audio_monitor import AudioMonitor
 from src.gemini_vision import (
     DailyQuotaTracker,
+    GeminiVisionAnalyzer,
     VitalsReading,
     annotate_vitals_frame,
     are_monitor_vitals_off_or_flat,
@@ -22,6 +23,13 @@ from src.gemini_vision import (
     format_vitals_summary,
     is_confident_patient_absent,
     is_patient_present_signal,
+    sanitize_vitals_reading,
+)
+from src.monitor_enhance import (
+    MonitorBoxTracker,
+    classify_monitor_lighting,
+    denoise_frames_temporal,
+    enhance_monitor_crop,
 )
 from src.notifier import AlertNotifier, parse_whatsapp_recipients
 from src.session import SessionNotFoundError, load_session_dict
@@ -887,3 +895,205 @@ def test_bed_presence_standby_confirm_suppress_and_resume(tmp_path: Path) -> Non
         assert "Low SpO2" in sent_alerts[4]["message"]
 
     asyncio.run(scenario())
+
+
+def test_monitor_enhance_lighting_modes_and_temporal_denoise() -> None:
+    import cv2
+    import numpy as np
+
+    # 1. Daytime color frame with heavy blue LCD backlight wash (BGR ≈ 232, 136, 15) + white dashes
+    day_room = np.full((360, 640, 3), (180, 190, 200), dtype=np.uint8)
+    blue_screen = np.full((120, 180, 3), (232, 136, 15), dtype=np.uint8)
+    cv2.putText(blue_screen, "-- / --", (30, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (250, 250, 250), 2)
+    assert classify_monitor_lighting(blue_screen, frame_bgr=day_room) == "day_color"
+
+    enh_day, mode_day = enhance_monitor_crop(blue_screen, frame_bgr=day_room, mode="auto", target_width=360)
+    assert mode_day == "day_color"
+    assert enh_day.shape[1] == 360
+    # Background blue wash should be pulled far down from 232 while bright text stays bright
+    assert float(np.median(enh_day[:, :, 0])) < 80.0
+    assert int(enh_day.max()) > 220
+
+    # 2. Powered-off black screen must stay dark (no noise blow-up)
+    off_screen = np.full((120, 180, 3), (14, 15, 16), dtype=np.uint8)
+    enh_off, _ = enhance_monitor_crop(off_screen, frame_bgr=day_room, mode="day_color", target_width=180)
+    assert float(np.mean(enh_off)) < 25.0
+
+    # 3. Dark color room -> dark_color mode
+    dark_room = np.full((360, 640, 3), (20, 25, 35), dtype=np.uint8)
+    dark_room[100:220, 200:380] = (180, 230, 190)  # colored glowing screen
+    assert classify_monitor_lighting(dark_room[100:220, 200:380], frame_bgr=dark_room) == "dark_color"
+    enh_dark, mode_dark = enhance_monitor_crop(dark_room[100:220, 200:380], frame_bgr=dark_room, mode="auto", target_width=360)
+    assert mode_dark == "dark_color"
+    assert enh_dark.shape[1] == 360
+
+    # 4. IR monochrome night frame -> ir_night mode
+    ir_room = np.full((360, 640, 3), 90, dtype=np.uint8)
+    ir_crop = np.full((120, 180, 3), 110, dtype=np.uint8)
+    cv2.putText(ir_crop, "98", (50, 75), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 255), 3)
+    assert classify_monitor_lighting(ir_crop, frame_bgr=ir_room) == "ir_night"
+    enh_ir, mode_ir = enhance_monitor_crop(ir_crop, frame_bgr=ir_room, mode="auto", target_width=360)
+    assert mode_ir == "ir_night"
+    assert enh_ir.shape[1] == 360
+
+    # 5. Temporal median suppresses single-frame speckle noise and ignores panned frames
+    rng = np.random.default_rng(42)
+    clean = np.full((80, 120, 3), 100, dtype=np.uint8)
+    panned = np.full((80, 120, 3), 220, dtype=np.uint8)
+    noisy_frames = [panned]
+    for _ in range(5):
+        noise = rng.integers(-15, 16, size=clean.shape)
+        noisy_frames.append(np.clip(clean.astype(np.int16) + noise, 0, 255).astype(np.uint8))
+    denoised = denoise_frames_temporal(noisy_frames, max_frames=5, max_scene_diff=12.0)
+    assert float(np.std(denoised.astype(np.float32) - 100.0)) < float(
+        np.std(noisy_frames[-1].astype(np.float32) - 100.0)
+    )
+    assert abs(float(np.mean(denoised)) - 100.0) < 3.0
+
+
+def test_monitor_box_tracker_follows_monitor_and_resets_on_pan() -> None:
+    import cv2
+    import numpy as np
+
+    frame1 = np.full((360, 640, 3), 210, dtype=np.uint8)
+    # Draw distinctive dark monitor bezel + blue screen with text at y=[144..288], x=[96..256] -> [400, 150, 800, 400]
+    cv2.rectangle(frame1, (96, 144), (256, 288), (20, 20, 20), -1)
+    cv2.rectangle(frame1, (108, 156), (244, 276), (220, 130, 20), -1)
+    cv2.line(frame1, (118, 190), (200, 190), (245, 245, 245), 2)
+    cv2.line(frame1, (118, 225), (200, 225), (245, 245, 245), 2)
+
+    tracker = MonitorBoxTracker()
+    assert tracker.locate(frame1) is None
+    tracker.update(frame1, [400, 150, 800, 400])
+
+    # Slightly shifted frame -> tracker still finds the monitor
+    frame2 = np.full((360, 640, 3), 210, dtype=np.uint8)
+    frame2[:, 16:] = frame1[:, :-16]
+    found = tracker.locate(frame2)
+    assert found is not None
+    assert abs(found[0] - 400) < 25 and abs(found[1] - 175) < 25
+
+    # Completely panned empty wall -> tracker returns None (pan-proof fallback)
+    wall = np.full((360, 640, 3), 205, dtype=np.uint8)
+    assert tracker.locate(wall) is None
+
+
+def test_sanitize_vitals_reading_blocks_hallucinations_and_standing_staff() -> None:
+    # Hallucinated values despite dashes/Leads Off and hidden mattress behind footboard
+    hallucinated = VitalsReading(
+        monitor_visible=True,
+        screen_status_banners=["ECG Leads Off"],
+        waveforms_active=False,
+        hr_raw_text="--",
+        spo2_raw_text="--",
+        bp_raw_text="--/--",
+        monitor_vitals_off_or_flat=True,
+        readable=True,
+        hr=89,
+        spo2=99,
+        bp_sys=134,
+        bp_dia=78,
+        monitor_box=[460, 150, 630, 380],
+        hr_box=[500, 310, 530, 360],
+        spo2_box=[530, 310, 560, 360],
+        bp_box=[560, 310, 590, 360],
+        people_summary="house help standing behind bed holding white sheet; mattress hidden by footboard",
+        bed_visible=False,
+        patient_on_bed=True,
+        bed_confidence="high",
+    )
+    cleaned = sanitize_vitals_reading(hallucinated)
+    assert cleaned.readable is False
+    assert cleaned.hr is None and cleaned.spo2 is None
+    assert cleaned.bp_sys is None and cleaned.bp_dia is None
+    assert cleaned.hr_box is None and cleaned.spo2_box is None and cleaned.bp_box is None
+    assert cleaned.monitor_vitals_off_or_flat is True
+    assert cleaned.patient_on_bed is None and cleaned.bed_confidence == "low"
+    assert "off/flat" in format_vitals_summary(cleaned).lower()
+
+    # Valid sharp reading matching raw text is preserved cleanly
+    valid = VitalsReading(
+        monitor_visible=True,
+        waveforms_active=True,
+        hr_raw_text="84",
+        spo2_raw_text="97%",
+        bp_raw_text="124/78",
+        monitor_vitals_off_or_flat=False,
+        readable=True,
+        hr=84,
+        spo2=97,
+        bp_sys=124,
+        bp_dia=78,
+        hr_box=[500, 310, 530, 360],
+        bed_visible=True,
+        patient_on_bed=True,
+        bed_confidence="high",
+    )
+    cleaned_valid = sanitize_vitals_reading(valid)
+    assert cleaned_valid.readable is True
+    assert cleaned_valid.hr == 84 and cleaned_valid.spo2 == 97
+    assert cleaned_valid.bp_sys == 124 and cleaned_valid.bp_dia == 78
+    assert cleaned_valid.patient_on_bed is True
+
+
+def test_gemini_vision_two_image_enhanced_crop_caching() -> None:
+    import cv2
+    import numpy as np
+
+    frame = np.full((360, 640, 3), (190, 195, 200), dtype=np.uint8)
+    cv2.rectangle(frame, (96, 144), (256, 288), (20, 20, 20), -1)
+    cv2.rectangle(frame, (108, 156), (244, 276), (230, 135, 18), -1)
+    cv2.putText(frame, "--/--", (140, 225), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (250, 250, 250), 2)
+
+    calls: list[dict] = []
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            calls.append({"model": model, "num_parts": len(contents), "config": config})
+            reply = VitalsReading(
+                monitor_visible=True,
+                screen_status_banners=["ECG Leads Off"],
+                waveforms_active=False,
+                hr_raw_text="--",
+                spo2_raw_text="--",
+                bp_raw_text="--/--",
+                monitor_vitals_off_or_flat=True,
+                readable=False,
+                monitor_box=[400, 150, 800, 400],
+                bed_visible=False,
+                patient_on_bed=None,
+                bed_confidence="low",
+            )
+
+            class Resp:
+                text = reply.model_dump_json()
+
+            return Resp()
+
+    class FakeClient:
+        models = FakeModels()
+
+    analyzer = GeminiVisionAnalyzer.__new__(GeminiVisionAnalyzer)
+    analyzer.client = FakeClient()
+    analyzer.model = "gemini-3.5-flash-lite"
+    analyzer.vitals_model = "gemini-3.5-flash-lite"
+    analyzer.quota = DailyQuotaTracker(daily_budget=420)
+    analyzer.media_resolution = "high"
+    analyzer.monitor_enhance_enabled = True
+    analyzer.monitor_enhance_mode = "auto"
+    analyzer._monitor_tracker = MonitorBoxTracker()
+    analyzer._last_enhance_mode = None
+
+    # 1st call (cold cache): discovery pass (prompt + full) + close-up pass (prompt + full + enhanced crop)
+    r1 = analyzer.read_vitals(frame, recent_frames=[frame, frame])
+    assert r1 is not None and r1.monitor_vitals_off_or_flat is True and r1.readable is False
+    assert len(calls) == 2
+    assert calls[0]["num_parts"] == 2
+    assert calls[1]["num_parts"] == 3
+    assert analyzer._last_enhance_mode == "day_color"
+
+    # 2nd call (warm cache): single Gemini call directly sending [prompt, full, enhanced_crop]!
+    r2 = analyzer.read_vitals(frame, recent_frames=[frame, frame])
+    assert r2 is not None and r2.monitor_vitals_off_or_flat is True
+    assert len(calls) == 3
+    assert calls[2]["num_parts"] == 3

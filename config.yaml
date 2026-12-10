@@ -72,6 +72,11 @@ audio:
 # Vision AI (Free Gemini API — set GEMINI_API_KEY in .env)
 vision:
   model: "gemini-3.5-flash-lite"
+  vitals_model: ""                   # Optional stronger model override for vitals only (blank = use `model`)
+  media_resolution: "high"           # Keep high visual detail for small monitor digits/dashes
+  monitor_enhance_enabled: true      # Send cropped + lighting-enhanced monitor close-up alongside room frame
+  monitor_enhance_mode: "auto"       # "auto" (day_color / dark_color / ir_night), or force a specific mode / "off"
+  temporal_denoise_frames: 5         # Median-stack up to N recent static frames on the monitor crop (0/1 to disable)
   daily_request_budget: 420          # Hard safety ceiling for free tier (500 RPD on Flash-Lite)
 
 # Family Alerts (configure secrets in .env)
