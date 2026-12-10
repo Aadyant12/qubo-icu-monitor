@@ -125,6 +125,7 @@ class AudioMonitor:
         cough_window_sec: int = 120,
         cough_min_hits: int = 8,
         cough_alert_cooldown_sec: int = 180,
+        alarm_enabled: bool = True,
         alarm_score_threshold: float = 0.25,
         alarm_min_consecutive_sec: int = 3,
         alarm_alert_cooldown_sec: int = 180,
@@ -136,6 +137,7 @@ class AudioMonitor:
         self.cough_window_sec = cough_window_sec
         self.cough_min_hits = cough_min_hits
         self.cough_alert_cooldown_sec = cough_alert_cooldown_sec
+        self.alarm_enabled = alarm_enabled
         self.alarm_score_threshold = alarm_score_threshold
         self.alarm_min_consecutive_sec = alarm_min_consecutive_sec
         self.alarm_alert_cooldown_sec = alarm_alert_cooldown_sec
@@ -256,36 +258,39 @@ class AudioMonitor:
             )
 
         # 2. Monitor alarm beep detection (consecutive streak)
-        best_alarm_label, best_alarm_score = "", 0.0
-        for label in ALARM_LABELS:
-            sc = scores.get(label, 0.0)
-            if sc > best_alarm_score:
-                best_alarm_label, best_alarm_score = label, sc
+        if getattr(self, "alarm_enabled", True):
+            best_alarm_label, best_alarm_score = "", 0.0
+            for label in ALARM_LABELS:
+                sc = scores.get(label, 0.0)
+                if sc > best_alarm_score:
+                    best_alarm_label, best_alarm_score = label, sc
 
-        if best_alarm_score >= self.alarm_score_threshold:
-            self._alarm_streak += 1
+            if best_alarm_score >= self.alarm_score_threshold:
+                self._alarm_streak += 1
+            else:
+                self._alarm_streak = 0
+
+            if (
+                self._alarm_streak >= self.alarm_min_consecutive_sec
+                and (ts - self._last_alarm_alert) >= self.alarm_alert_cooldown_sec
+            ):
+                self._last_alarm_alert = ts
+                streak = self._alarm_streak
+                self._alarm_streak = 0
+                events.append(
+                    AudioEvent(
+                        kind="monitor_alarm",
+                        score=best_alarm_score,
+                        matched_label=best_alarm_label or "Alarm",
+                        summary=(
+                            f"Patient monitor alarm/beep heard for {streak} consecutive seconds "
+                            f"({best_alarm_label} {best_alarm_score:.2f}). Please check vitals!"
+                        ),
+                        needs_vlm_verification=needs_verify,
+                    )
+                )
         else:
             self._alarm_streak = 0
-
-        if (
-            self._alarm_streak >= self.alarm_min_consecutive_sec
-            and (ts - self._last_alarm_alert) >= self.alarm_alert_cooldown_sec
-        ):
-            self._last_alarm_alert = ts
-            streak = self._alarm_streak
-            self._alarm_streak = 0
-            events.append(
-                AudioEvent(
-                    kind="monitor_alarm",
-                    score=best_alarm_score,
-                    matched_label=best_alarm_label or "Alarm",
-                    summary=(
-                        f"Patient monitor alarm/beep heard for {streak} consecutive seconds "
-                        f"({best_alarm_label} {best_alarm_score:.2f}). Please check vitals!"
-                    ),
-                    needs_vlm_verification=needs_verify,
-                )
-            )
 
         return events
 

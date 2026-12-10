@@ -28,6 +28,9 @@ from src.gemini_vision import (
     bgr_to_jpeg_bytes,
     evaluate_vitals_breaches,
     format_vitals_summary,
+    has_live_vitals,
+    is_confident_patient_absent,
+    is_patient_present_signal,
 )
 from src.notifier import AlertNotifier
 from src.session import SessionNotFoundError, build_authenticated_client
@@ -88,6 +91,7 @@ class ICUBackupAgent:
                 cough_window_sec=int(audio_cfg.get("cough_window_sec", 120)),
                 cough_min_hits=int(audio_cfg.get("cough_min_hits", 8)),
                 cough_alert_cooldown_sec=int(audio_cfg.get("cough_alert_cooldown_sec", 180)),
+                alarm_enabled=bool(audio_cfg.get("alarm_enabled", True)),
                 alarm_score_threshold=float(audio_cfg.get("alarm_score_threshold", 0.25)),
                 alarm_min_consecutive_sec=int(audio_cfg.get("alarm_min_consecutive_sec", 3)),
                 alarm_alert_cooldown_sec=int(audio_cfg.get("alarm_alert_cooldown_sec", 180)),
@@ -113,11 +117,16 @@ class ICUBackupAgent:
             on_audio_chunk=self._handle_audio_chunk,
         )
 
-        # Vitals debounce, periodic summary, & live status heartbeat state
+        # Vitals debounce, periodic summary, bed-presence standby, & live status heartbeat state
         self._vitals_breach_streak = 0
         self._last_vitals_alert_ts = 0.0
         self._last_vitals_poll_ts = 0.0
         self._last_vitals_summary_ts = 0.0
+        self._patient_absent = False
+        self._absence_candidate_streak = 0
+        self._absence_confirm_due_ts = 0.0
+        self._last_standby_motion_check_ts = 0.0
+        self._standby_motion_since: float | None = None
         self._last_heartbeat_ts = 0.0
         self._last_audio_summary = "waiting..."
         self._last_pose_summary = "waiting..."
@@ -191,9 +200,15 @@ class ICUBackupAgent:
             reading = await asyncio.to_thread(self.vision.read_vitals, frame)
         except Exception as exc:
             print(f"[WARN] Gemini vitals read failed ({reason}): {exc}")
+            if reason == "absence_confirm":
+                self._absence_candidate_streak = 0
+                self._absence_confirm_due_ts = 0.0
             return
 
         if reading is None:
+            if reason == "absence_confirm":
+                self._absence_candidate_streak = 0
+                self._absence_confirm_due_ts = 0.0
             return
 
         self.store.log_vitals(
@@ -207,10 +222,17 @@ class ICUBackupAgent:
         print(
             f"[VITALS][{reason}] visible={reading.monitor_visible} readable={reading.readable} "
             f"HR={reading.hr} SpO2={reading.spo2} BP={reading.bp_sys}/{reading.bp_dia} "
+            f"bed_visible={reading.bed_visible} on_bed={reading.patient_on_bed}({reading.bed_confidence}) "
+            f"off_flat={reading.monitor_vitals_off_or_flat} "
             f"(quota {self.vision.quota.used_today}/{self.vision.quota.daily_budget}) {reading.notes}"
         )
 
         thresholds = vitals_cfg.get("thresholds", {})
+        if await self._evaluate_bed_presence(
+            reading, frame, thresholds=thresholds, ts_now=ts_now
+        ):
+            return
+
         breaches = evaluate_vitals_breaches(reading, thresholds)
         urgent_sent = False
 
@@ -266,11 +288,162 @@ class ICUBackupAgent:
                 meta=reading.model_dump(),
             )
 
+    async def _evaluate_bed_presence(
+        self,
+        reading,
+        frame,
+        *,
+        thresholds: dict[str, Any],
+        ts_now: float,
+    ) -> bool:
+        """Manage patient-absent standby transitions.
+
+        Returns True when vitals/summary alerts should be suppressed for this reading
+        (either standby is active or an absence confirmation re-check is pending).
+        """
+        bed_cfg = self.cfg.get("bed_presence", {})
+        if not bed_cfg.get("enabled", True):
+            return False
+
+        patient_absent = bool(getattr(self, "_patient_absent", False))
+        alert_priority = str(bed_cfg.get("alert_priority", "default"))
+
+        if patient_absent:
+            if is_patient_present_signal(reading):
+                self._patient_absent = False
+                self._absence_candidate_streak = 0
+                self._absence_confirm_due_ts = 0.0
+                self._standby_motion_since = None
+                self._vitals_breach_streak = 0
+                self._last_vitals_alert_ts = 0.0
+                # Avoid sending a redundant low-priority hourly summary right alongside the return alert.
+                self._last_vitals_summary_ts = ts_now
+
+                if reading.bed_visible and reading.patient_on_bed is True:
+                    msg = (
+                        "Patient detected back on bed. Resuming vitals, coughing, and tube-pull monitoring."
+                    )
+                else:
+                    msg = (
+                        "Live vitals detected on monitor. Resuming vitals, coughing, and tube-pull monitoring."
+                    )
+
+                if has_live_vitals(reading):
+                    msg = f"{msg} | {format_vitals_summary(reading)}"
+                    attach_frame = annotate_vitals_frame(
+                        frame, reading, thresholds=thresholds
+                    )
+                else:
+                    if reading.notes:
+                        msg = f"{msg} | Notes: {reading.notes}"
+                    attach_frame = frame
+
+                await self._send_and_log(
+                    alert_type="patient_returned",
+                    priority=alert_priority,
+                    title="Patient Back on Bed — Monitoring Resumed",
+                    message=msg,
+                    tags="bed,white_check_mark",
+                    frame_bgr=attach_frame,
+                    meta=reading.model_dump(),
+                )
+                return False
+
+            print("[INFO] Standby active (patient still absent); suppressing patient alerts.")
+            return True
+
+        require_high = bool(bed_cfg.get("require_high_confidence", True))
+        if is_confident_patient_absent(reading, require_high_confidence=require_high):
+            confirm_checks = max(1, int(bed_cfg.get("confirm_checks", 2)))
+            confirm_delay_sec = max(5, int(bed_cfg.get("confirm_delay_sec", 45)))
+            streak = int(getattr(self, "_absence_candidate_streak", 0)) + 1
+            self._absence_candidate_streak = streak
+
+            if streak >= confirm_checks:
+                self._patient_absent = True
+                self._absence_confirm_due_ts = 0.0
+                self._standby_motion_since = None
+                self._vitals_breach_streak = 0
+                msg = (
+                    "Patient is not on bed and monitor vitals are off/flat. "
+                    "Pausing vitals, hourly summary, coughing, and tube-pull alerts until patient returns. "
+                    "Camera stream alerts remain active."
+                )
+                if reading.notes:
+                    msg = f"{msg} | Notes: {reading.notes}"
+                await self._send_and_log(
+                    alert_type="patient_absent",
+                    priority=alert_priority,
+                    title="Patient Not on Bed — Monitoring Paused",
+                    message=msg,
+                    tags="bed,pause_button",
+                    frame_bgr=frame,
+                    meta=reading.model_dump(),
+                )
+                return True
+
+            self._absence_confirm_due_ts = ts_now + confirm_delay_sec
+            print(
+                f"[INFO] Bed appears empty and monitor vitals off/flat ({streak}/{confirm_checks}); "
+                f"confirming in {confirm_delay_sec}s..."
+            )
+            return True
+
+        # Fail safe: any uncertainty or presence resets candidate streak and keeps monitoring active.
+        self._absence_candidate_streak = 0
+        self._absence_confirm_due_ts = 0.0
+        return False
+
+    async def _maybe_check_return_on_motion(
+        self, assessment, *, now: float | None = None
+    ) -> bool:
+        """While in standby, trigger an early Gemini bed-presence check on sustained bed motion/pose."""
+        if not getattr(self, "_patient_absent", False):
+            return False
+        bed_cfg = self.cfg.get("bed_presence", {})
+        if not bed_cfg.get("enabled", True):
+            return False
+
+        ts_now = time.time() if now is None else now
+        cooldown = max(10, int(bed_cfg.get("return_motion_cooldown_sec", 60)))
+        dwell_needed = float(bed_cfg.get("return_motion_dwell_sec", 2.0))
+        tube_guard = getattr(self, "tube_guard", None)
+        min_motion = getattr(tube_guard, "min_motion_ratio", 0.0025) if tube_guard is not None else 0.0025
+
+        if assessment.camera_panned:
+            self._standby_motion_since = None
+            return False
+
+        motion_active = assessment.patient_found or (assessment.localized_motion_ratio >= min_motion)
+        if not motion_active:
+            self._standby_motion_since = None
+            return False
+
+        since = getattr(self, "_standby_motion_since", None)
+        if since is None:
+            self._standby_motion_since = ts_now
+            since = ts_now
+
+        sustained = assessment.patient_found or ((ts_now - since) >= dwell_needed)
+        last_check = float(getattr(self, "_last_standby_motion_check_ts", 0.0))
+        if sustained and (ts_now - last_check) >= cooldown:
+            self._standby_motion_since = None
+            self._last_standby_motion_check_ts = ts_now
+            self._last_vitals_poll_ts = ts_now
+            print("[INFO] Bed motion/pose detected during standby; checking Gemini if patient returned...")
+            await self._run_vitals_check(reason="standby_motion", now=ts_now)
+            return True
+        return False
+
     async def _audio_event_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
                 ev = await asyncio.wait_for(self._audio_event_queue.get(), timeout=1.0)
             except asyncio.TimeoutError:
+                continue
+
+            if getattr(self, "_patient_absent", False):
+                print(f"[INFO] Suppressing {ev.kind} audio alert while in standby (patient absent).")
                 continue
 
             latest = self.stream.get_latest_frame()
@@ -395,12 +568,14 @@ class ICUBackupAgent:
             latest = self.stream.get_latest_frame()
             if latest is not None:
                 frame_ts, frame = latest
-                # 2. Local pan/tilt-proof Hand-to-Tube Pose Tracking
+                # 2. Local pan/tilt-proof Hand-to-Tube Pose Tracking (or standby return-motion check)
                 if self.tube_guard is not None and frame_ts > last_seen_frame_ts:
                     last_seen_frame_ts = frame_ts
                     assessment = await asyncio.to_thread(self.tube_guard.process_frame, frame)
                     self._last_pose_summary = assessment.debug_note
-                    if assessment.should_verify_with_vlm:
+                    if self._patient_absent:
+                        await self._maybe_check_return_on_motion(assessment, now=now)
+                    elif assessment.should_verify_with_vlm:
                         print(
                             f"[INFO] Local trigger ({assessment.trigger_reason or assessment.debug_note}); "
                             "verifying 3-frame burst with Gemini..."
@@ -443,9 +618,18 @@ class ICUBackupAgent:
                                 frame_bgr=frame,
                             )
 
-                # 3. Scheduled Vitals Check (every 10 min by default to stay inside Gemini free tier)
+                # 3a. Pending bed-absence confirmation check (short delay after first empty-bed reading)
+                if (
+                    self._absence_confirm_due_ts > 0.0
+                    and now >= self._absence_confirm_due_ts
+                    and (max_frame_age_sec <= 0 or (now - frame_ts) <= max_frame_age_sec)
+                ):
+                    self._absence_confirm_due_ts = 0.0
+                    self._last_vitals_poll_ts = now
+                    await self._run_vitals_check(reason="absence_confirm", now=now)
+                # 3b. Scheduled Vitals & Bed-Presence Check (every 10 min by default to stay inside Gemini free tier)
                 # Skip when the latest frame is stale so offline stalls never waste Gemini quota.
-                if (now - self._last_vitals_poll_ts) >= vitals_interval and (
+                elif (now - self._last_vitals_poll_ts) >= vitals_interval and (
                     max_frame_age_sec <= 0 or (now - frame_ts) <= max_frame_age_sec
                 ):
                     self._last_vitals_poll_ts = now
@@ -468,8 +652,13 @@ class ICUBackupAgent:
                     stream_state = f"waiting ({gap:.0f}s; {err_code})"
                 else:
                     stream_state = f"waiting ({gap:.0f}s)"
+                mode_str = (
+                    "STANDBY(patient absent)"
+                    if self._patient_absent
+                    else ("confirming_absent" if self._absence_confirm_due_ts > 0.0 else "active")
+                )
                 print(
-                    f"[STATUS] stream={stream_state} | audio=[{self._last_audio_summary}] "
+                    f"[STATUS] mode={mode_str} | stream={stream_state} | audio=[{self._last_audio_summary}] "
                     f"| pose=[{self._last_pose_summary}] | gemini={quota_str}",
                     flush=True,
                 )

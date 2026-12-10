@@ -49,6 +49,35 @@ class VitalsReading(BaseModel):
         default=None,
         description="Bounding box [ymin, xmin, ymax, xmax] (0-1000 normalized) of the BP digits read as `bp_sys`/`bp_dia`, or null.",
     )
+    bed_visible: bool = Field(
+        default=False,
+        description=(
+            "True if the patient's hospital bed surface is clearly visible in the frame "
+            "(not panned away, not completely dark, and not heavily obstructed)."
+        ),
+    )
+    patient_on_bed: bool | None = Field(
+        default=None,
+        description=(
+            "True if the patient is visibly lying or resting on the hospital bed (including under blankets/sheets). "
+            "False ONLY if the bed is clearly visible and unmistakably empty with no patient on it. "
+            "Null if uncertain, obscured, or bed_visible is False."
+        ),
+    )
+    bed_confidence: str = Field(
+        default="low",
+        description="'high', 'medium', or 'low' confidence for the patient_on_bed determination.",
+    )
+    monitor_vitals_off_or_flat: bool = Field(
+        default=False,
+        description=(
+            "True ONLY if you can clearly verify that all vitals on the patient monitor are off or flat — "
+            "i.e., the monitor screen is powered off/blank/dark OR shows only flatlines, dashes ('--'), "
+            "zeros, or detached-sensor/standby state with NO active waveforms or live HR/SpO2/BP readings. "
+            "Must be False if ANY live vital sign number or active waveform is visible, OR if the monitor "
+            "is unreadable due to glare/bloom/blur/obstruction or not visible in the frame."
+        ),
+    )
     notes: str = Field(
         default="",
         description="Brief reason if unreadable (e.g. 'night vision glare', 'caregiver blocking') or brief observation.",
@@ -160,6 +189,50 @@ def evaluate_vitals_breaches(reading: VitalsReading, thresholds: dict[str, Any])
             breaches.append(f"High BP Dia: {reading.bp_dia} (> {thresholds.get('bp_dia_max', 100)})")
 
     return breaches
+
+
+def has_live_vitals(reading: VitalsReading) -> bool:
+    """Return True if Gemini read at least one positive live numeric vital sign."""
+    if not reading.readable:
+        return False
+    return any(
+        val is not None and val > 0
+        for val in (reading.hr, reading.spo2, reading.bp_sys, reading.bp_dia)
+    )
+
+
+def are_monitor_vitals_off_or_flat(reading: VitalsReading) -> bool:
+    """Return True only when Gemini confirms the monitor is off/flat AND no live vitals were read."""
+    if not reading.monitor_vitals_off_or_flat:
+        return False
+    if has_live_vitals(reading):
+        return False
+    return True
+
+
+def is_confident_patient_absent(
+    reading: VitalsReading,
+    *,
+    require_high_confidence: bool = True,
+) -> bool:
+    """Fail-safe predicate: True ONLY if bed is clearly empty AND monitor vitals are confirmed off/flat."""
+    if not reading.bed_visible or reading.patient_on_bed is not False:
+        return False
+    if not are_monitor_vitals_off_or_flat(reading):
+        return False
+    conf = (reading.bed_confidence or "").strip().lower()
+    if require_high_confidence:
+        return conf == "high"
+    return conf in ("high", "medium")
+
+
+def is_patient_present_signal(reading: VitalsReading) -> bool:
+    """Return True if the patient is seen back on the bed OR live vitals are active on the monitor."""
+    if reading.bed_visible and reading.patient_on_bed is True:
+        return True
+    if has_live_vitals(reading):
+        return True
+    return False
 
 
 def format_vitals_summary(
@@ -540,14 +613,24 @@ class GeminiVisionAnalyzer:
         img = bgr_to_pil(frame_bgr, max_width=2560)
         prompt = (
             "You are assisting a family with a home ICU backup camera monitor.\n"
-            "Locate the multiparameter patient monitor screen anywhere in this room photo "
-            "(the camera can rotate, so the screen position may vary).\n"
-            "CRITICAL SAFETY RULE:\n"
+            "Locate the multiparameter patient monitor screen and inspect the hospital bed in this room photo "
+            "(the camera can rotate, so positions may vary).\n"
+            "CRITICAL SAFETY RULES — VITALS:\n"
             "- Only report numeric values for HR (heart rate), SpO2 (oxygen %), and BP (systolic/diastolic) "
             "if the individual digits are genuinely sharp and unmistakable.\n"
             "- If the digits are blurred, too small, blocked by a person, or overexposed/bloomed into "
             "solid white blobs (common in infrared night vision), you MUST return readable=false and null "
             "for those fields. NEVER guess or hallucinate medical numbers.\n"
+            "- Set monitor_vitals_off_or_flat=true ONLY if you can clearly see the patient monitor screen "
+            "and confirm it is either powered OFF (blank/dark screen) OR powered ON with all vital signs "
+            "off/flatlined/dashed ('--')/zero and NO active waveforms or live numbers. "
+            "If the monitor is out of frame, blocked, blurred, or white-glared so you cannot tell, "
+            "you MUST set monitor_vitals_off_or_flat=false.\n"
+            "CRITICAL SAFETY RULES — BED PRESENCE:\n"
+            "- Set bed_visible=true if the hospital bed surface is clearly visible in the frame.\n"
+            "- Set patient_on_bed=true if the patient is lying/resting on the bed (even if mostly covered by blankets).\n"
+            "- Set patient_on_bed=false ONLY if the bed is clearly visible and unmistakably empty with no patient on it.\n"
+            "- If you are unsure or the bed is obstructed/out of view, return patient_on_bed=null and bed_confidence='low'.\n"
             "BOUNDING BOXES (for visual verification overlay):\n"
             "- All boxes use [ymin, xmin, ymax, xmax] integer coordinates normalized to 0-1000.\n"
             "- If the patient monitor screen is visible, return its box in monitor_box.\n"

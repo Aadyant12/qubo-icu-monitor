@@ -16,9 +16,12 @@ from src.gemini_vision import (
     DailyQuotaTracker,
     VitalsReading,
     annotate_vitals_frame,
+    are_monitor_vitals_off_or_flat,
     bgr_to_jpeg_bytes,
     evaluate_vitals_breaches,
     format_vitals_summary,
+    is_confident_patient_absent,
+    is_patient_present_signal,
 )
 from src.notifier import AlertNotifier, parse_whatsapp_recipients
 from src.session import SessionNotFoundError, load_session_dict
@@ -61,6 +64,9 @@ def test_config_yaml_loads_expected_sections() -> None:
     assert cfg["vitals"]["thresholds"]["spo2_min"] == 87
     assert cfg["vitals"]["summary_interval_sec"] == 3600
     assert cfg["vitals"]["consecutive_breaches_to_alert"] == 1
+    assert cfg["bed_presence"]["enabled"] is True
+    assert cfg["bed_presence"]["confirm_checks"] == 2
+    assert cfg["audio"]["alarm_enabled"] is False
     assert cfg["tube_guard"]["hand_to_face_ratio"] == 1.15
     assert cfg["notifications"]["ntfy_enabled"] is True
     assert cfg["notifications"]["whatsapp_enabled"] is True
@@ -242,6 +248,13 @@ def test_audio_monitor_rolling_cough_and_alarm_streak() -> None:
     assert mon.evaluate_scores({"Beep, bleep": 0.50}, now=2000.0) == []
     alarm_events = mon.evaluate_scores({"Alarm": 0.60}, now=2001.0)
     assert len(alarm_events) == 1 and alarm_events[0].kind == "monitor_alarm"
+
+    # Disabling monitor alarm suppresses alarm events without affecting cough detection
+    mon.alarm_enabled = False
+    assert mon.evaluate_scores({"Beep, bleep": 0.90}, now=3000.0) == []
+    assert mon.evaluate_scores({"Alarm": 0.95}, now=3001.0) == []
+    assert mon.evaluate_scores({"Alarm": 0.95}, now=3002.0) == []
+    assert mon._alarm_streak == 0
 
 
 def test_whatsapp_parsing_and_dry_run_notifier(tmp_path: Path) -> None:
@@ -632,3 +645,245 @@ def test_qubopy_stop_stream_patched_to_v1() -> None:
     patch_qubopy_stop_stream()
     assert "/stream-manager/api/v1/" in qubopy.const.PATH_STOP_STREAM
     assert qubopy.client.PATH_STOP_STREAM == qubopy.const.PATH_START_STREAM
+
+
+def test_bed_presence_predicates_fail_safe() -> None:
+    empty_and_off = VitalsReading(
+        monitor_visible=True,
+        readable=False,
+        bed_visible=True,
+        patient_on_bed=False,
+        bed_confidence="high",
+        monitor_vitals_off_or_flat=True,
+    )
+    assert are_monitor_vitals_off_or_flat(empty_and_off) is True
+    assert is_confident_patient_absent(empty_and_off) is True
+    assert is_patient_present_signal(empty_and_off) is False
+
+    # Must fail safe if monitor is NOT confirmed off/flat (e.g. IR glare or live waveforms)
+    empty_but_glare = empty_and_off.model_copy(update={"monitor_vitals_off_or_flat": False})
+    assert is_confident_patient_absent(empty_but_glare) is False
+
+    # Must fail safe if live positive vitals contradict monitor_vitals_off_or_flat
+    contradictory_live = empty_and_off.model_copy(update={"readable": True, "hr": 74})
+    assert are_monitor_vitals_off_or_flat(contradictory_live) is False
+    assert is_confident_patient_absent(contradictory_live) is False
+    assert is_patient_present_signal(contradictory_live) is True
+
+    # Must fail safe if confidence is not high or bed is not visible
+    low_conf = empty_and_off.model_copy(update={"bed_confidence": "medium"})
+    assert is_confident_patient_absent(low_conf, require_high_confidence=True) is False
+    not_visible = empty_and_off.model_copy(update={"bed_visible": False})
+    assert is_confident_patient_absent(not_visible) is False
+
+    # Present signal when patient is back on bed
+    back_on_bed = VitalsReading(
+        monitor_visible=True,
+        readable=False,
+        bed_visible=True,
+        patient_on_bed=True,
+        bed_confidence="high",
+        monitor_vitals_off_or_flat=True,
+    )
+    assert is_patient_present_signal(back_on_bed) is True
+
+
+def test_bed_presence_standby_confirm_suppress_and_resume(tmp_path: Path) -> None:
+    import numpy as np
+    from src.audio_monitor import AudioEvent
+    from src.main import ICUBackupAgent
+    from src.tube_guard import PoseAssessment
+
+    frame = np.full((360, 640, 3), 50, dtype=np.uint8)
+    sent_alerts: list[dict] = []
+
+    class FakeNotifier:
+        async def send(self, **kwargs):
+            sent_alerts.append(kwargs)
+            return {"fake": "ok"}
+
+    class FakeStream:
+        def __init__(self) -> None:
+            self.frame_ts = 1000.0
+            self.gap = 1.0
+
+        def get_latest_frame(self):
+            return (self.frame_ts, frame)
+
+        def seconds_since_last_frame(self) -> float:
+            return self.gap
+
+        def is_stream_limit_reached(self) -> bool:
+            return False
+
+        def get_last_error(self):
+            return (None, None, 0.0)
+
+    class FakeVision:
+        def __init__(self, readings: list[VitalsReading]) -> None:
+            self._readings = list(readings)
+            self.quota = DailyQuotaTracker(daily_budget=420)
+
+        def read_vitals(self, _frame):
+            self.quota.record()
+            return self._readings.pop(0)
+
+    empty_off = VitalsReading(
+        monitor_visible=True,
+        readable=False,
+        bed_visible=True,
+        patient_on_bed=False,
+        bed_confidence="high",
+        monitor_vitals_off_or_flat=True,
+        notes="bed empty, monitor powered off",
+    )
+    uncertain = VitalsReading(
+        monitor_visible=True,
+        readable=False,
+        bed_visible=False,
+        patient_on_bed=None,
+        bed_confidence="low",
+        monitor_vitals_off_or_flat=False,
+        notes="camera panned",
+    )
+    returned_breach = VitalsReading(
+        monitor_visible=True,
+        readable=True,
+        hr=82,
+        spo2=84,
+        bp_sys=120,
+        bp_dia=76,
+        bed_visible=True,
+        patient_on_bed=True,
+        bed_confidence="high",
+        monitor_vitals_off_or_flat=False,
+        notes="patient back under blanket",
+    )
+
+    agent = ICUBackupAgent.__new__(ICUBackupAgent)
+    agent.cfg = {
+        "camera": {"stream_offline_alert_min": 5, "stream_offline_reminder_min": 30},
+        "vitals": {
+            "enabled": True,
+            "summary_interval_sec": 3600,
+            "summary_priority": "low",
+            "consecutive_breaches_to_alert": 1,
+            "alert_cooldown_sec": 300,
+            "thresholds": {"hr_min": 55, "hr_max": 115, "spo2_min": 87},
+        },
+        "bed_presence": {
+            "enabled": True,
+            "require_high_confidence": True,
+            "confirm_checks": 2,
+            "confirm_delay_sec": 45,
+            "return_motion_dwell_sec": 2.0,
+            "return_motion_cooldown_sec": 60,
+            "alert_priority": "default",
+        },
+    }
+    agent.store = MonitorStore(db_path=tmp_path / "standby_test.db")
+    agent.notifier = FakeNotifier()
+    agent.stream = FakeStream()
+    agent.vision = FakeVision([empty_off, uncertain, empty_off, empty_off, empty_off, returned_breach])
+    agent.audio_monitor = None
+    agent.tube_guard = None
+    agent._audio_event_queue = asyncio.Queue()
+    agent._stop_event = asyncio.Event()
+    agent._vitals_breach_streak = 0
+    agent._last_vitals_alert_ts = 0.0
+    agent._last_vitals_poll_ts = 0.0
+    agent._last_vitals_summary_ts = 0.0
+    agent._patient_absent = False
+    agent._absence_candidate_streak = 0
+    agent._absence_confirm_due_ts = 0.0
+    agent._last_standby_motion_check_ts = 0.0
+    agent._standby_motion_since = None
+    agent._stream_offline_alerted = False
+    agent._last_stream_offline_alert_ts = 0.0
+
+    async def scenario() -> None:
+        # 1. First empty-bed + off-monitor check schedules confirmation 45s later, no alert yet
+        agent.stream.frame_ts = 999.0
+        await agent._run_vitals_check(reason="scheduled", now=1000.0)
+        assert agent._patient_absent is False
+        assert agent._absence_candidate_streak == 1
+        assert agent._absence_confirm_due_ts == 1045.0
+        assert len(sent_alerts) == 0
+
+        # 2. Uncertain confirmation check fails safe -> resets streak, stays active (and sends hourly summary)
+        agent.stream.frame_ts = 1044.0
+        await agent._run_vitals_check(reason="absence_confirm", now=1045.0)
+        assert agent._patient_absent is False
+        assert agent._absence_candidate_streak == 0
+        assert agent._absence_confirm_due_ts == 0.0
+        assert len(sent_alerts) == 1
+        assert sent_alerts[0]["title"] == "Hourly Vitals Update"
+
+        # 3. Two confirmed empty-bed + off-monitor checks -> enters standby and alerts once with photo
+        agent.stream.frame_ts = 1644.0
+        await agent._run_vitals_check(reason="scheduled", now=1645.0)
+        assert agent._patient_absent is False
+        assert agent._absence_confirm_due_ts == 1690.0
+        assert len(sent_alerts) == 1
+
+        agent.stream.frame_ts = 1689.0
+        await agent._run_vitals_check(reason="absence_confirm", now=1690.0)
+        assert agent._patient_absent is True
+        assert len(sent_alerts) == 2
+        assert sent_alerts[1]["title"] == "Patient Not on Bed — Monitoring Paused"
+        assert sent_alerts[1]["image_jpeg"] is not None
+
+        # 4. Subsequent check while still absent stays silent (no hourly vitals summary)
+        agent.stream.frame_ts = 5500.0
+        await agent._run_vitals_check(reason="scheduled", now=5501.0)
+        assert agent._patient_absent is True
+        assert len(sent_alerts) == 2
+
+        # 5. Audio events (cough / monitor_alarm) are suppressed while in standby
+        agent._audio_event_queue.put_nowait(
+            AudioEvent(kind="cough", score=0.7, matched_label="Cough", summary="Coughing")
+        )
+        audio_task = asyncio.create_task(agent._audio_event_loop())
+        await asyncio.sleep(0.05)
+        agent._stop_event.set()
+        await audio_task
+        agent._stop_event.clear()
+        assert len(sent_alerts) == 2
+
+        # 6. Stream offline watchdog (#6) STILL fires via ntfy during standby
+        agent.stream.gap = 310.0
+        await agent._check_stream_health(now=5600.0)
+        assert len(sent_alerts) == 3
+        assert sent_alerts[2]["channels"] == ("ntfy",)
+        assert "Unavailable" in sent_alerts[2]["title"]
+        agent.stream.gap = 1.0
+
+        # 7. Sustained localized motion during standby triggers early Gemini check & auto-resumes!
+        motion_assessment = PoseAssessment(
+            poses_detected=0,
+            patient_found=False,
+            hand_near_face=False,
+            min_hand_face_ratio=None,
+            localized_motion_ratio=0.03,
+            camera_panned=False,
+            dwell_sec=0.0,
+            should_verify_with_vlm=False,
+            caregiver_detected=False,
+        )
+        agent.stream.frame_ts = 5699.0
+        # First motion tick starts dwell timer
+        assert await agent._maybe_check_return_on_motion(motion_assessment, now=5700.0) is False
+        assert agent._patient_absent is True
+        # 2.5s later -> triggers standby_motion check -> patient back with Low SpO2 (84%)!
+        agent.stream.frame_ts = 5702.0
+        assert await agent._maybe_check_return_on_motion(motion_assessment, now=5702.5) is True
+        assert agent._patient_absent is False
+        # Must send BOTH "Patient Back on Bed — Monitoring Resumed" AND urgent "Abnormal Vitals Detected"
+        assert len(sent_alerts) == 5
+        assert sent_alerts[3]["title"] == "Patient Back on Bed — Monitoring Resumed"
+        assert sent_alerts[3]["image_jpeg"] is not None
+        assert sent_alerts[4]["title"] == "Abnormal Vitals Detected"
+        assert sent_alerts[4]["priority"] == "urgent"
+        assert "Low SpO2" in sent_alerts[4]["message"]
+
+    asyncio.run(scenario())

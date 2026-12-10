@@ -32,6 +32,17 @@ vitals:
     bp_dia_min: 55
     bp_dia_max: 100
 
+# Bed Presence / Auto-Standby (pauses patient alerts when bed is empty & monitor vitals are off/flat)
+# Camera stream health alerts always remain active.
+bed_presence:
+  enabled: true
+  require_high_confidence: true      # Only enter standby when Gemini has high confidence bed is empty
+  confirm_checks: 2                  # Initial empty-bed check + 1 confirmation check before entering standby
+  confirm_delay_sec: 45              # Wait N seconds before running the confirmation Gemini check
+  return_motion_dwell_sec: 2.0       # Sustained bed motion seconds needed in standby to trigger early return check
+  return_motion_cooldown_sec: 60     # Minimum seconds between motion-triggered return checks in standby
+  alert_priority: "default"          # Priority for standby-paused and patient-returned alerts
+
 # Hand-to-Tube Detection (Pan/Tilt-Proof: body-relative pose tracking, no fixed boxes!)
 tube_guard:
   enabled: true
@@ -53,6 +64,7 @@ audio:
   cough_min_hits: 8                  # Alert if >= 8 seconds of coughing within 2 minutes
   cough_alert_cooldown_sec: 180
   # Patient monitor audible alarm beep detection
+  alarm_enabled: false               # Disabled for now; set true to re-enable monitor alarm beep alerts
   alarm_score_threshold: 0.25
   alarm_min_consecutive_sec: 3       # Alert if alarm beeps persist >= 3 consecutive seconds
   alarm_alert_cooldown_sec: 180
