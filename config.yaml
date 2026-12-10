@@ -60,7 +60,7 @@ audio:
 # Vision AI (Free Gemini API — set GEMINI_API_KEY in .env)
 vision:
   model: "gemini-3.5-flash-lite"
-  daily_request_budget: 220          # Hard safety ceiling for free tier
+  daily_request_budget: 420          # Hard safety ceiling for free tier (500 RPD on Flash-Lite)
 
 # Family Alerts (configure secrets in .env)
 notifications:

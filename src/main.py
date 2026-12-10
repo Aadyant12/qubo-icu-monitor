@@ -64,7 +64,7 @@ class ICUBackupAgent:
         try:
             self.vision = GeminiVisionAnalyzer(
                 model=str(vision_cfg.get("model", "gemini-3.5-flash-lite")),
-                daily_budget=int(vision_cfg.get("daily_request_budget", 220)),
+                daily_budget=int(vision_cfg.get("daily_request_budget", 420)),
             )
         except ValueError as exc:
             print(f"[WARN] {exc}")

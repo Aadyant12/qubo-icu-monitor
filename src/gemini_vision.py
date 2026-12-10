@@ -88,7 +88,7 @@ class AudioCheckResult(BaseModel):
 class DailyQuotaTracker:
     """Simple UTC-day counter to keep Gemini usage comfortably inside free-tier RPD limits."""
 
-    daily_budget: int = 220
+    daily_budget: int = 420
     _day: str = ""
     _used: int = 0
 
@@ -518,7 +518,7 @@ class GeminiVisionAnalyzer:
         *,
         api_key: str | None = None,
         model: str = "gemini-3.5-flash-lite",
-        daily_budget: int = 220,
+        daily_budget: int = 420,
     ) -> None:
         key = (api_key or os.getenv("GEMINI_API_KEY") or "").strip()
         if not key:
